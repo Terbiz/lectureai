@@ -99,7 +99,7 @@
     // ══════════════════════════════════════════════════════════════
     //  STATE
     // ══════════════════════════════════════════════════════════════
-    let recObj = null, isRec = false, finalTr = '', interimTr = '', pastedTr = '', tmode = 'live';
+    let isRec = false, finalTr = '', interimTr = '', pastedTr = '', tmode = 'live';
     let _lastSRActivity = 0, _srRestartFails = 0, _srWatchdog = null;
     let timerSec = 0, timerInt = null, mathDet = false;
     let uploadedFiles = [];
@@ -117,33 +117,6 @@
     let SKILL_TEXT = {};
     let skillSchemiOn = safeGet(SKILL_SCHEMI_KEY) === 'true';
     let skillsReady = Promise.resolve();
-
-    // Gestione sospensione pagina (iPad/iPhone)
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') {
-    if (isRec && recObj) {
-      console.log('[SR] Pagina visibile, tentativo di riavvio...');
-      try {
-        recObj.stop();
-      } catch(e) {}
-      
-      setTimeout(() => {
-        if (isRec) {
-          try {
-            recObj.start();
-            toast('Trascrizione riavviata automaticamente', 'ok');
-          } catch(e) {
-            console.warn('[SR] Riavvio fallito dopo visibilitychange:', e);
-          }
-        }
-      }, 500);
-    }
-  } else {
-    if (isRec) {
-      console.log('[SR] Pagina in background, la trascrizione potrebbe fermarsi');
-    }
-  }
-});
 
     // Avviso prima di uscire: se c'è una registrazione in corso o una bozza di trascrizione
     window.addEventListener('beforeunload', (e) => {
@@ -277,8 +250,8 @@ document.addEventListener('visibilitychange', () => {
       // Non svuotare una casella che il browser ha già ripristinato da solo
       const tp = document.getElementById('tpaste');
       if (!textTxt.trim() && tp && tp.value.trim()) textTxt = tp.value;
-      finalTr = liveTxt;
-      interimTr = interimTxt;
+      finalTr = liveTxt + (interimTxt.trim() ? (liveTxt && !/\s$/.test(liveTxt) ? ' ' : '') + interimTxt.trim() + ' ' : '');
+      interimTr = '';
       pastedTr = textTxt;
       if (tp) tp.value = textTxt;
       renderTbox();
@@ -886,25 +859,9 @@ document.addEventListener('visibilitychange', () => {
     // ══════════════════════════════════════════════════════════════
     document.addEventListener('DOMContentLoaded', () => {
       const sel = document.getElementById('langSel');
-      if (sel) {
-        sel.addEventListener('change', () => {
-          if (isRec) {
-            console.log('[SR] Lingua cambiata durante la registrazione:', sel.value);
-          }
-          try {
-            if (recObj) {
-              try { recObj.stop(); } catch(_) {}
-              try { recObj.onend = null; recObj.onerror = null; recObj.onresult = null; } catch(_) {}
-            }
-            recObj = null;
-            buildRecObj();
-            console.log('[SR] Oggetto ricreato con lingua:', sel.value);
-          } catch (e) {
-            console.warn('[SR] Errore ricreando oggetto:', e);
-          }
-        });
-      }
+      if (sel) sel.addEventListener('change', () => { if (isRec) srEnd(); });   // riparte da sola con la lingua nuova
     });
+
     function toggleRec() { isRec ? pauseRec() : startRec(); }
 
     async function startRec() {
@@ -927,9 +884,13 @@ document.addEventListener('visibilitychange', () => {
         toast('Su Safari/iPad: tieni la pagina in primo piano. Se esci dal browser la trascrizione potrebbe interrompersi.', 'ok');
       }
 
-      if (!_micStream) {
+      const isMobile = _srIOS || /Android/i.test(navigator.userAgent);
+      if (!_micStream && !_micChecked) {
         try {
           _micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          // Su tablet e telefoni il microfono non si può tenere in due: ottenuto il permesso si libera
+          // subito, così resta tutto al riconoscimento vocale
+          if (isMobile) { _micStream.getTracks().forEach(t => t.stop()); _micStream = null; _micChecked = true; }
         } catch (err) {
           if (err.name === 'NotAllowedError')
             toast('Permesso microfono negato. Clicca il lucchetto in alto a sinistra → Microfono → Consenti.', 'err');
@@ -941,7 +902,7 @@ document.addEventListener('visibilitychange', () => {
         }
       }
 
-      const track = _micStream.getAudioTracks()[0];
+      const track = _micStream ? _micStream.getAudioTracks()[0] : null;
       if (track && !track.onended) {
         track.onended = () => {
           if (isRec) {
@@ -962,129 +923,234 @@ document.addEventListener('visibilitychange', () => {
       startTimer();
       startSRWatchdog();
 
-      if (!recObj) buildRecObj();
-      try { recObj.start(); } catch (e) { console.warn('[SR start]', e.message); }
+      _srDenied = 0;
+      srStart();   // se la sessione precedente si sta ancora chiudendo, parte appena finisce
     }
 
-    function buildRecObj() {
+    // ══════════════════════════════════════════════════════════════
+    //  MOTORE DELLA REGISTRAZIONE
+    //  Regola: una parola comparsa sullo schermo non si butta mai. O il browser la conferma, o viene
+    //  salvata così com'è quando la sessione finisce (pausa, stop, blocco, cambio lingua o scheda).
+    //  Ogni avvio del riconoscimento è una "sessione"; i risultati di una sessione chiusa si ignorano.
+    // ══════════════════════════════════════════════════════════════
+    const SR_STUCK_MS = 25000;        // nessun segnale dal browser per tanto tempo = riconoscimento bloccato
+    const SR_STOP_WAIT_MS = 1500;     // attesa della fine dopo uno stop, poi si chiude a forza
+    let _srSession = null;            // sessione attiva o in chiusura
+    let _srRetryTimer = null;         // riavvio programmato
+    let _srEverStarted = false;
+    let _srDenied = 0;                // rifiuti consecutivi del microfono
+    let _micChecked = false;          // permesso già ottenuto (tablet e telefoni)
+    const _srIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+    function srWords(t) { return normForMatch(t).match(/[a-z0-9]+/g) || []; }
+
+    // Il testo provvisorio "prev" è andato perso passando a "next"? Sì se next è vuoto, oppure se next
+    // parla d'altro (meno del 30% delle parole in comune). Le normali revisioni di poche parole non contano.
+    function srWasLost(prev, next) {
+      const p = srWords(prev);
+      if (!p.length) return false;
+      const n = new Set(srWords(next));
+      if (!n.size) return true;
+      return p.length >= 4 && p.filter(x => n.has(x)).length / p.length < 0.3;
+    }
+
+    // Aggiunge testo definitivo alla trascrizione (variabile e casella)
+    function srCommit(text) {
+      const t = String(text || '').replace(/\s+/g, ' ').trim();
+      if (!t) return;
+      const chunk = (finalTr && !/\s$/.test(finalTr) ? ' ' : '') + t + ' ';
+      finalTr += chunk;
+      if (hasMath(t)) { mathDet = true; document.getElementById('mathBadge').classList.add('on'); }
+      appendFinalToTbox(chunk);
+    }
+
+    function srShowInterim(s) {
+      interimTr = s ? Object.keys(s.interim).map(Number).sort((a, b) => a - b).map(i => s.interim[i].trim()).filter(Boolean).join(' ') : '';
+      updateInterimTbox(interimTr);
+    }
+
+    // Salva come definitivo il testo provvisorio rimasto nella sessione
+    function srFlush(s) {
+      if (!s) return;
+      const left = Object.keys(s.interim).map(Number).sort((a, b) => a - b).map(i => s.interim[i].trim()).filter(Boolean).join(' ');
+      s.interim = {};
+      interimTr = '';
+      updateInterimTbox('');
+      srCommit(left);
+    }
+
+    function srOnResult(s, e) {
+      _lastSRActivity = Date.now(); _srRestartFails = 0;
+      const len = e.results.length;
+      const now = {};         // testo provvisorio dopo questo evento
+      const finals = [];
+      for (let i = 0; i < len; i++) {
+        const r = e.results[i];
+        const t = (r[0] && r[0].transcript) || '';
+        if (r.isFinal) {
+          if (!s.done.has(i)) { s.done.add(i); finals.push([i, t]); }
+        } else if (!s.done.has(i) && t.trim()) now[i] = t;
+      }
+      const everything = finals.map(f => f[1]).concat(Object.values(now)).join(' ');
+      // Per ogni testo provvisorio di prima: è stato confermato o aggiornato, oppure è sparito?
+      for (const k of Object.keys(s.interim)) {
+        const i = +k;
+        const fin = finals.find(f => f[0] === i);
+        const next = fin ? fin[1] : (now[i] || '');
+        if (srWasLost(s.interim[i], next) && srWasLost(s.interim[i], everything)) {
+          console.warn('[SR] testo provvisorio salvato:', s.interim[i].trim().slice(0, 60));
+          srCommit(s.interim[i]);
+        }
+      }
+      for (const f of finals) srCommit(f[1]);
+      s.interim = now;
+      srShowInterim(s);
+      chkBtn();
+    }
+
+    function srSetState(live) {
+      if (!isRec) return;
+      document.getElementById('recLbl').textContent = live ? 'In Registrazione...' : 'Riconnessione...';
+    }
+
+    function srSchedule(ms) {
+      clearTimeout(_srRetryTimer);
+      _srRetryTimer = setTimeout(srStart, ms);
+    }
+
+    // Avvia una sessione nuova. Se la precedente si sta ancora chiudendo, parte appena finisce.
+    function srStart() {
+      clearTimeout(_srRetryTimer); _srRetryTimer = null;
+      if (!isRec || _srSession) return;
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      recObj = new SR();
-      recObj.lang = document.getElementById('langSel').value;
-      recObj.continuous = true; recObj.interimResults = true; recObj.maxAlternatives = 1;
-
-      recObj.onresult = (e) => {
-        _lastSRActivity = Date.now(); _srRestartFails = 0;
-        let newFinal = '';
-        interimTr = '';
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          const t = e.results[i][0].transcript;
-          if (e.results[i].isFinal) {
-            newFinal += t + ' ';
-            if (hasMath(t)) { mathDet = true; document.getElementById('mathBadge').classList.add('on'); }
-          } else interimTr += t;
-        }
-        if (newFinal) {
-          finalTr += newFinal;
-          appendFinalToTbox(newFinal);
-        }
-        updateInterimTbox(interimTr);
-        chkBtn();
-      };
-
-      recObj.onerror = (e) => {
-        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-          isRec = false;
-          stopSRWatchdog();
-          document.getElementById('recBtn').classList.remove('on');
-          document.getElementById('recLbl').textContent = 'Inizia Registrazione';
-          document.getElementById('stopBtn').style.display = 'none';
-          document.getElementById('tmr').classList.remove('on');
-          stopTimer();
-          toast('Permesso revocato. Aggiorna la pagina e riprova.', 'err');
-        } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
-          console.warn('[SR]', e.error);
-        }
-      };
-
-      const isSafariIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-
-      recObj.onend = () => {
-        if (!isRec) return;
-
-        if (interimTr && interimTr.trim()) {
-          const pending = interimTr.trim() + ' ';
-          finalTr += pending;
-          appendFinalToTbox(pending);
-          interimTr = '';
-          updateInterimTbox('');
-          chkBtn();
-        }
-
-        const restartDelay = isSafariIOS ? 1200 : 300;
-
-        setTimeout(() => {
-          if (!isRec) return;
-          try {
-            recObj.start();
-            _srRestartFails = 0;
-          } catch (err) {
-            _srRestartFails++;
-            if (_srRestartFails >= 3) {
-              console.warn('[SR] ricreo oggetto dopo riavvii falliti');
-              try { recObj.onend = null; recObj.onerror = null; recObj.onresult = null; } catch (_) { }
-              buildRecObj();
-              try { recObj.start(); } catch (_) { }
-              _srRestartFails = 0;
-            }
-          }
-        }, restartDelay);
-      };
+      const rec = new SR();
+      const s = { rec, interim: {}, done: new Set(), closed: false, killTimer: null };
+      rec.lang = document.getElementById('langSel').value;
+      rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
+      const alive = () => { if (!s.closed) _lastSRActivity = Date.now(); };
+      rec.onstart = () => { alive(); _srEverStarted = true; _srRestartFails = 0; srSetState(true); };
+      rec.onaudiostart = rec.onsoundstart = rec.onspeechstart = rec.onsoundend = rec.onspeechend = alive;
+      rec.onresult = e => { if (!s.closed) srOnResult(s, e); };
+      rec.onerror = e => { if (!s.closed) srOnError(s, e); };
+      rec.onend = () => srClose(s);
+      _srSession = s;
+      _lastSRActivity = Date.now();
+      try { rec.start(); }
+      catch (err) {
+        // Avvio rifiutato: si riprova, con attese crescenti, finché la registrazione è attiva
+        console.warn('[SR start]', err.message);
+        s.closed = true;
+        _srSession = null;
+        _srRestartFails++;
+        srSetState(false);
+        srSchedule(Math.min(300 * Math.pow(2, _srRestartFails - 1), 5000));
+      }
     }
 
+    // Fine di una sessione (dal browser o forzata): il testo rimasto si salva, poi si riparte se serve
+    function srClose(s) {
+      if (s.closed) return;
+      s.closed = true;
+      clearTimeout(s.killTimer);
+      srFlush(s);
+      if (_srSession === s) _srSession = null;
+      chkBtn();
+      if (isRec) {
+        // Se le sessioni finiscono subito una dopo l'altra (es. rete assente) le attese crescono
+        const fast = Date.now() - _lastSRActivity < 500 && s.failed;
+        _srRestartFails = fast ? _srRestartFails + 1 : 0;
+        if (s.failed) srSetState(false);
+        if (_srIOS && document.hidden) return;   // sull'iPad in secondo piano non può ripartire: riparte al ritorno
+        srSchedule(s.failed ? Math.min(500 * Math.pow(2, _srRestartFails), 8000) : (_srIOS ? 400 : 100));
+      }
+    }
+
+    // Chiude la sessione attiva con garbo (il browser consegna le ultime parole); se non risponde, a forza
+    function srEnd() {
+      const s = _srSession;
+      if (!s || s.closed || s.killTimer) return;
+      s.killTimer = setTimeout(() => {
+        try { s.rec.abort(); } catch (_) { }
+        srClose(s);
+      }, SR_STOP_WAIT_MS);
+      try { s.rec.stop(); } catch (_) { srClose(s); }
+    }
+
+    function srOnError(s, e) {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        s.failed = true;
+        // Dopo un'interruzione (pagina in secondo piano) l'iPad può rifiutare un riavvio: si riprova qualche volta
+        if (_srEverStarted && (document.hidden || _srDenied < 3)) { _srDenied++; return; }
+        srStopUi();
+        srEnd();   // se il browser non chiude la sessione, la chiude il sito (salvando il testo)
+        toast('Il microfono non è più disponibile. Controlla il permesso e premi di nuovo Registra: il testo è salvo.', 'err');
+      } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
+        s.failed = true;
+        console.warn('[SR]', e.error);
+      }
+    }
+    function srStopUi() {
+      isRec = false;
+      clearTimeout(_srRetryTimer); _srRetryTimer = null;
+      stopSRWatchdog();
+      document.getElementById('recBtn').classList.remove('on');
+      document.getElementById('recLbl').textContent = 'Inizia Registrazione';
+      document.getElementById('stopBtn').style.display = 'none';
+      document.getElementById('tmr').classList.remove('on');
+      stopTimer();
+    }
+
+    // Controllo periodico: se il riconoscimento è fermo o muto da troppo tempo, riparte da solo
     function startSRWatchdog() {
       stopSRWatchdog();
       _srWatchdog = setInterval(() => {
-        if (!isRec) return;
-        const silentFor = Date.now() - _lastSRActivity;
-        if (silentFor > 25000) {
+        if (!isRec || (_srIOS && document.hidden)) return;
+        if (!_srSession && !_srRetryTimer) { srStart(); return; }
+        if (_srSession && Date.now() - _lastSRActivity > SR_STUCK_MS) {
+          console.warn('[SR] nessun segnale: riavvio');
           _lastSRActivity = Date.now();
-          toast('Trascrizione bloccata, riavvio automatico in corso...', 'ok');
-          try { recObj.stop(); } catch (_) { }
-          try { recObj.onend = null; recObj.onerror = null; recObj.onresult = null; } catch (_) { }
-          buildRecObj();
-          setTimeout(() => { if (isRec) { try { recObj.start(); } catch (_) { } } }, 300);
+          srSetState(false);
+          srEnd();
         }
-      }, 8000);
+      }, 4000);
     }
     function stopSRWatchdog() {
       if (_srWatchdog) { clearInterval(_srWatchdog); _srWatchdog = null; }
     }
 
+    // Cambio scheda o app. Uscendo: si salva subito il testo. Tornando: la registrazione NON viene interrotta
+    // se è ancora viva; riparte solo se si è fermata (sull'iPad il sistema la ferma senza avvisare).
+    let _hiddenAt = 0;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') {
+        _hiddenAt = Date.now();
+        saveTranscriptBackup();
+        return;
+      }
+      if (!isRec) return;
+      _srDenied = 0;
+      const away = Date.now() - _hiddenAt;
+      if (!_srSession) srStart();
+      else if (_srIOS && away > 3000 && _lastSRActivity < _hiddenAt + 1500) srEnd();   // muta da quando sei uscito
+    });
+    window.addEventListener('pagehide', () => { try { saveTranscriptBackup(); } catch (_) { } });
+
     function pauseRec() {
       if (!isRec) return;
       isRec = false;
+      clearTimeout(_srRetryTimer); _srRetryTimer = null;
       stopSRWatchdog();
-      if (recObj) { try { recObj.stop(); } catch (_) { } }
+      srEnd();
       document.getElementById('recBtn').classList.remove('on');
       document.getElementById('recLbl').textContent = 'Riprendi';
       stopTimer();
     }
 
     function stopRec() {
-      if (interimTr && interimTr.trim() && !document.getElementById('tbox').querySelector('.tbox-ph')) {
-        finalTr += interimTr + ' ';
-        interimTr = '';
-        renderTbox();
-      }
-      isRec = false;
-      stopSRWatchdog();
-      if (recObj) { try { recObj.stop(); } catch (_) { } }
-      document.getElementById('recBtn').classList.remove('on');
-      document.getElementById('recLbl').textContent = 'Inizia Registrazione';
-      document.getElementById('stopBtn').style.display = 'none';
-      document.getElementById('tmr').classList.remove('on');
-      stopTimer(); chkBtn();
+      srStopUi();
+      srEnd();
+      chkBtn();
     }
 
     function renderTbox() {
@@ -1144,6 +1210,7 @@ document.addEventListener('visibilitychange', () => {
       if (tmode !== 'live') return;
       const tbox = document.getElementById('tbox');
       let inter = tbox.querySelector('.interim');
+      if (text) { const ph = tbox.querySelector('.tbox-ph'); if (ph) ph.remove(); }
       if (!text) {
         if (inter) inter.textContent = '';
         return;
@@ -1174,6 +1241,7 @@ document.addEventListener('visibilitychange', () => {
       finalTr = '';
       interimTr = '';
       pastedTr = '';
+      if (_srSession) _srSession.interim = {};
       // Svuota anche la casella Testo: altrimenti il testo visibile tornerebbe nella generazione
       const tp = document.getElementById('tpaste');
       if (tp) tp.value = '';
@@ -1467,8 +1535,12 @@ document.addEventListener('visibilitychange', () => {
       if (!entry) return;
       lastData = entry.data;
       currentLessonId = entry.id;
-      if (entry.transcript) { finalTr = entry.transcript; interimTr = ''; renderTbox(); }
-      safeRemove(TRANS_BACKUP_KEY);
+      const draft = (finalTr + ' ' + interimTr).trim();
+      const savedDraft = !draft || hist.some(h => String(h.transcript || '').trim() === draft);
+      if (!isRec && !_srSession && savedDraft) {
+        if (entry.transcript) { finalTr = entry.transcript; interimTr = ''; renderTbox(); }
+        safeRemove(TRANS_BACKUP_KEY);
+      } else if (!savedDraft) toast('La trascrizione non ancora salvata resta nella scheda Registra.', 'ok');
       const lbl = document.getElementById('histDropdownLabel');
       if (lbl) lbl.textContent = entry.title || 'Cronologia appunti';
       closeAllDropdowns();
