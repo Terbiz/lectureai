@@ -52,7 +52,7 @@ targets: [app, obsidian]
 | Fonte, dettaglio, curiosità che interrompe il filo | nota a piè di pagina `[^1]` |
 | Concetto che merita una nota propria | link `[[Concetto]]` (la prima volta che compare) |
 | File, video o pagina citati | embed `![[...]]` o link `[testo](url)` |
-| Materia e argomenti | 1–3 tag in fondo: `#materia/argomento` |
+| Materia e argomenti | 1–3 tag in fondo con la materia e gli argomenti veri della lezione (es. `#chimica/acidi`) |
 | Formula | `$...$` inline, `$$...$$` se isolata o lunga |
 | Codice | blocco con il linguaggio |
 | Contenuto superato o corretto dal professore | barrato `~~...~~` seguito dalla forma giusta |

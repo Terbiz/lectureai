@@ -80,7 +80,6 @@
       return t.replace(/\s{2,}/g, ' ').trim();
     }
 
-    const LONG_TRANSCRIPT_CHARS = 120000;
     const WORDS_PER_CHUNK = 1500;
     function splitChunks(text) {
       const words = text.split(/\s+/);
@@ -846,10 +845,7 @@
       const words = finalTr.trim().split(/\s+/).filter(Boolean).length;
       const badge = document.getElementById('tkBadge');
       if (words > 9000) {
-        badge.innerHTML = `⚠ Trascrizione lunga (${words.toLocaleString()} parole) — elaborazione a blocchi`;
-        badge.classList.add('on');
-      } else if (words > 7000) {
-        badge.innerHTML = `${words.toLocaleString()} parole — vicino alla soglia per l'elaborazione a blocchi`;
+        badge.textContent = `Trascrizione lunga (${words.toLocaleString()} parole): la generazione può richiedere qualche minuto`;
         badge.classList.add('on');
       } else badge.classList.remove('on');
     }
@@ -1643,7 +1639,7 @@ Schema JSON (rispetta quest'ordine dei campi):
 - Hai a disposizione tutta la sintassi di Obsidian descritta nelle skill (evidenze colorate, callout, tabelle, frecce, note a piè di pagina, link, tag, formule, codice, schemi). Usa ogni strumento quando rende gli appunti più chiari, scegliendolo come indicano le skill.
 - Scrivi in Markdown; l'HTML solo nei casi previsti dalla skill comandi-markdown.
 - Codice in blocchi solo per materie tecniche. Formule LaTeX solo per formule presenti nella lezione: inline $...$, display $$...$$. Nel JSON ogni backslash va raddoppiato (es. \\\\frac).
-- Riferimenti al PDF: una riga che inizia con 📄 p.X: ...
+- Riferimenti al PDF (solo se è stato fornito un PDF): una riga che inizia con 📄 p.X: ...
 
 ═══ 3. ALTRI CAMPI ═══
 - diagrams: [] se sotto ci sono le skill degli schemi (gli schemi vanno in notes_md come blocchi mermaid). Altrimenti da 1 a 3 diagrammi, solo per processi o gerarchie presenti nella lezione.
@@ -1743,10 +1739,14 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
     function getPanel() {
       return customPanel || PRESET_PANELS[activePreset] || PRESET_PANELS[DEFAULT_PRESET];
     }
-    // extra: istruzioni aggiuntive (es. unione dei segmenti), inserite prima del controllo finale
-    function getSys(extra) {
+    // extra: istruzioni aggiuntive, inserite prima del controllo finale.
+    // notesOnly: la richiesta scrive solo gli appunti (i punti dell'elenco sostituiscono la scaletta)
+    function getSys(extra, notesOnly) {
+      const check = notesOnly
+        ? FINAL_CHECK.replace(/1\. lecture_outline[^\n]*/, '1. Ogni punto dell\'elenco ricevuto compare negli appunti.')
+        : FINAL_CHECK;
       return BASE_SYS.replace('{DISCIPLINE_PANEL}', getPanel()) + getSkillsBlock() + (extra || '')
-        + FINAL_CHECK + (skillSchemiOn ? FINAL_CHECK_SCHEMI : '');
+        + check + (skillSchemiOn ? FINAL_CHECK_SCHEMI : '');
     }
 
     async function loadSkills() {
@@ -1770,26 +1770,6 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
       skillSchemiOn = !!document.getElementById('skSchemi').checked;
       safeSet(SKILL_SCHEMI_KEY, String(skillSchemiOn));
     }
-    function getSysMerge() {
-      return getSys(`
-
-────────────────────────────────
-CONTESTO: stai UNENDO gli appunti di più segmenti della stessa lezione in UN UNICO documento con lo schema JSON descritto sopra.
-- notes_md è obbligatorio ed è il corpo completo degli appunti in Markdown: sezioni ##, mai HTML per i titoli.
-- Compila lecture_outline sull'intera lezione; la sequenza segue l'ordine dei segmenti.
-- Non perdere nulla: ogni esempio, nome proprio, numero, sigla o aneddoto di un segmento resta negli appunti finali. Se due segmenti trattano lo stesso argomento, uniscili senza togliere esempi.
-- Se i segmenti descrivono N livelli, fasi o tipi, negli appunti finali ce ne sono N.
-- Flashcard: almeno 10.`);
-    }
-    // ══════════════════════════════════════════════════════════════
-    //  PROMPT SEGMENTO (usato per il chunking di trascrizioni lunghe)
-    // ══════════════════════════════════════════════════════════════
-    const SYS_CHUNK = `Sei un assistente accademico universitario multidisciplinare.
-Stai analizzando il segmento {N} di {TOT} di una trascrizione automatica di lezione, che può contenere errori di riconoscimento vocale.
-Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
-{"segment":{N},"topics_covered":["argomenti nell'ordine in cui compaiono"],"key_points":["punto 1","punto 2"],"formulas_or_code":["formula o codice se presente"],
-"summary_text":"appunti del segmento in Markdown semplice, lunghi circa un terzo del segmento: tutti i concetti, gli esempi, i nomi propri, i numeri e gli aneddoti, nell'ordine della lezione. Nessuna evidenza e nessuno schema. Correggi i termini storpiati solo se il contesto non lascia dubbi; altrimenti scrivi la forma sentita seguita da [?]."}`;
-
     // ══════════════════════════════════════════════════════════════
     //  API CALLS — passano per il proxy Flask locale (niente CORS)
     // ══════════════════════════════════════════════════════════════
@@ -1804,7 +1784,10 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     // (il leggero scrive appunti più corti e perde dettagli). Quelli non disponibili vengono saltati.
     const GEM_TIERS = {
       heavy: ['gemini-flash-latest', 'gemini-3-flash-preview', 'gemini-3.6-flash', 'gemini-2.5-flash', 'gemini-flash-lite-latest', 'gemini-2.5-flash-lite'],
-      light: ['gemini-flash-lite-latest', 'gemini-2.5-flash-lite', 'gemini-flash-latest', 'gemini-2.5-flash']
+      // Lavori leggeri a blocchi: mai sul modello forte, per non consumarne la quota giornaliera
+      light: ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'],
+      // Trascrizione dell'audio: una sola richiesta, quindi può scendere sui modelli forti se serve
+      audio: ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-2.5-flash']
     };
     let _geminiModelsCache = null;   // Set dei modelli disponibili per la chiave
     let _geminiModelsFp = '';        // chiave a cui si riferisce l'elenco
@@ -2127,15 +2110,21 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       throw new Error('Gemini è sovraccarico al momento. Riprova tra qualche minuto oppure passa su Anthropic Claude dal menu in alto. ' + m);
     }
 
+    // Temperatura: i modelli Gemini 3 (e gli alias "latest") vanno usati a 1.0, come consiglia Google;
+    // nelle prove sulla stessa lezione a 1.0 hanno inventato meno nomi che a 0.4
+    function gemTemp(model) { return /gemini-(3|flash-latest|flash-lite-latest|pro-latest)/i.test(model) ? 1.0 : 0.4; }
+
     async function callGemini(userMsg, sysOverride, opts) {
       const sys = sysOverride || getSys();
       const tier = (opts && opts.tier) || 'heavy';
+      const json = !(opts && opts.json === false);
       return geminiRun(tier, (model, o) => {
         const body = {
           systemInstruction: { parts: [{ text: sys }] },
           contents: [{ role: 'user', parts: [{ text: userMsg || '' }] }],
-          generationConfig: { temperature: 0.4, maxOutputTokens: 65536, responseMimeType: 'application/json' }
+          generationConfig: { temperature: gemTemp(model), maxOutputTokens: 65536 }
         };
+        if (json) body.generationConfig.responseMimeType = 'application/json';
         // Il modello leggero 2.5 non ragiona di default: un piccolo budget lo aiuta a seguire le istruzioni
         if (o.thinking && /2\.5-flash-lite/i.test(model)) body.generationConfig.thinkingConfig = { thinkingBudget: 2048 };
         return fetch(`/api/gemini/${model}:generateContent`, {
@@ -2193,10 +2182,11 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     }
 
     // opts.tier: 'heavy' (appunti, unione, correzione) o 'light' (riassunti dei segmenti); vale per Gemini
+    // opts.json === false: risposta in testo semplice (es. rifinitura della trascrizione)
     async function callAI(msg, sysOverride, opts) {
       if (provider === 'gemini') return callGemini(msg, sysOverride, opts);
       if (provider === 'anthropic') return callAnthropic(msg, sysOverride);
-      return callDeepSeek(msg, sysOverride);
+      return callDeepSeek(msg, sysOverride, 0, opts);
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -2205,7 +2195,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     const DS_RETRYABLE = new Set([429, 500, 502, 503, 504, 529]);
     const DS_MAX_RETRIES = 3;
 
-    async function callDeepSeek(userMsg, sysOverride, retryCount) {
+    async function callDeepSeek(userMsg, sysOverride, retryCount, opts) {
       retryCount = retryCount || 0;
       const sys = sysOverride || getSys();
       const body = {
@@ -2215,9 +2205,9 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           { role: 'user', content: userMsg || '' }
         ],
         temperature: 0.4,
-        max_tokens: 8192,
-        response_format: { type: 'json_object' }
+        max_tokens: 8192
       };
+      if (!(opts && opts.json === false)) body.response_format = { type: 'json_object' };
 
       throwIfAborted();
       Prog.model('deepseek-chat');
@@ -2240,7 +2230,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           const wait = Math.min(3000 * Math.pow(2, retryCount), 15000) + Math.random() * 800;
           const label = res.status === 529 ? 'DeepSeek sovraccarico' : 'Limite richieste raggiunto';
           await waitWithCountdown(wait, label);
-          return callDeepSeek(userMsg, sysOverride, retryCount + 1);
+          return callDeepSeek(userMsg, sysOverride, retryCount + 1, opts);
         }
         throw new Error(e + (res.status === 529 ? ' — DeepSeek è sovraccarico, riprova tra qualche minuto.' : ''));
       }
@@ -2381,7 +2371,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     // Trascrizione di un file audio con il modello leggero (con cambio automatico se serve)
     async function transcribeAudioFile(file) {
       if (file.size <= INLINE_AUDIO_MAX) {
-        return geminiRun('light', model => {
+        return geminiRun('audio', model => {
           const fd = new FormData();
           fd.append('audio', file, file.name);
           fd.append('key', apiKey);
@@ -2393,7 +2383,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       const fileUri = await uploadAudioToGemini(file);
       Prog.note('');
       const mimeType = file.type || 'audio/mp4';
-      return geminiRun('light', model => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      return geminiRun('audio', model => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
@@ -2542,6 +2532,8 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
 
     const TOO_SHORT_TAG = 'troppo brevi rispetto alla lezione';
     const MISSING_REFS_TAG = 'citati a lezione mancano negli appunti';
+    const MISSING_POINTS_TAG = 'punti della lezione mancano negli appunti';
+    const INVENTED_TAG = 'non compaiono nella lezione';
 
     // ── Contesto per i controlli di contenuto (solo lezioni elaborate in una volta) ──
     // minLen: lunghezza minima attesa, calcolata dal materiale. Conta le parole di contenuto DISTINTE
@@ -2562,14 +2554,60 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       const present = text instanceof Set ? text : new Set(noteTokens(text));
       return words.filter(w => present.has(w)).length / words.length >= 0.6;
     }
-    function buildQualityCtx(parsed, srcText) {
-      if (!srcText) return null;
-      const srcSet = new Set(noteTokens(srcText));
-      const refs = ((parsed.lecture_outline && Array.isArray(parsed.lecture_outline.riferimenti)) ? parsed.lecture_outline.riferimenti : [])
+    // opts.points: elenco dei punti (generazione in passaggi) · opts.extraSources: altri testi ammessi
+    // (appunti a mano, PDF, correzioni accettate) · opts.refined: testo da dare alla correzione
+    function buildQualityCtx(parsed, srcText, opts) {
+      opts = opts || {};
+      const sources = [srcText, ...(opts.extraSources || [])].filter(Boolean).join('\n');
+      if (!sources.trim()) return null;
+      const srcSet = new Set(noteTokens(srcText || ''));
+      const refs = opts.points ? [] : ((parsed.lecture_outline && Array.isArray(parsed.lecture_outline.riferimenti)) ? parsed.lecture_outline.riferimenti : [])
         .map(r => String(r || '').trim()).filter(Boolean)
         .filter(r => refCovered(r, srcSet))   // solo ciò che è davvero nella lezione (niente nomi inventati)
         .slice(0, 60);
-      return { srcLen: srcText.length, minLen: expectedMinNotesLen(srcText), refs };
+      return {
+        srcLen: (srcText || '').length, minLen: srcText ? expectedMinNotesLen(srcText) : 0, refs,
+        points: opts.points || [], sourceSet: new Set(noteTokens(sources)), sourceText: opts.refined || srcText || ''
+      };
+    }
+
+    // Punti dell'elenco assenti dagli appunti: presente se almeno il 40% delle sue parole significative c'è
+    // (calibrato sulla lezione di prova: 7 punti davvero assenti su 118 negli appunti completi, 83 in quelli corti)
+    const POINT_MIN_COVER = 0.4;
+    function missingPoints(md, ctx) {
+      if (!ctx || !ctx.points || !ctx.points.length) return [];
+      const present = new Set(noteTokens(md));
+      return ctx.points.filter(p => {
+        const w = noteTokens(p).filter(x => x.length >= 4 && !NOTE_STOPWORDS.has(x));
+        return w.length && w.filter(x => present.has(x)).length / w.length < POINT_MIN_COVER;
+      });
+    }
+
+    // Nomi (persone, prodotti, aziende, versioni) presenti negli appunti ma in nessuna fonte:
+    // nelle prove il modello riempiva i punti incomprensibili con nomi che conosce (es. "Claude 3.5 Sonnet", "GPT-4o")
+    function inventedNames(md, ctx) {
+      if (!ctx || !ctx.sourceSet || !ctx.sourceSet.size) return [];
+      const t = stripCode(String(md || '')).replace(/https?:\/\/\S+/g, ' ');
+      const found = new Map();
+      // Parole con il punto solo all'interno (es. "3.5", "design.md"): un punto seguito da spazio chiude il nome
+      const W = '[\\p{L}\\p{N}+\\-]*(?:\\.[\\p{L}\\p{N}+\\-]+)*';
+      const re = new RegExp('[A-Z]' + W + '(?:[ \\t]+(?:[A-Z]' + W + '|\\d' + W + '))*|\\b\\p{L}+[\\-.]?\\d' + W, 'gu');
+      for (const m of t.matchAll(re)) {
+        const name = m[0].replace(/[.\-]+$/, '');
+        const before = t.slice(Math.max(0, m.index - 12), m.index);
+        // Inizio di frase o di riga; "es.", "ecc.", "cfr." non chiudono la frase
+        const atStart = m.index === 0 || (/(^|[.!?:;>*#(«"'`|\-•]\s*|\d\.\s)$/.test(before) && !/\b(es|ecc|cfr|pag|p|dott|prof)\.\s*$/i.test(before))
+          || /\n\s*$/.test(before);
+        const words = name.split(/\s+/);
+        const hasDigit = /\d/.test(name) && /\p{L}/u.test(name);
+        const multi = words.length >= 2;
+        const acronym = /^[A-Z]{2,5}$/.test(name);   // sigle generiche (HTML, CSS, API, UI...): non si controllano
+        if (acronym) continue;
+        if (!hasDigit && !multi && atStart) continue;  // parola qualunque a inizio frase
+        const missing = noteTokens(name).filter(w => (w.length >= 3 || /\d/.test(w)) && !NOTE_STOPWORDS.has(w) && !ctx.sourceSet.has(w));
+        if (missing.length) found.set(name.toLowerCase(), name);
+      }
+      return [...found.values()].slice(0, 15);
     }
     function missingRefs(md, ctx) {
       if (!ctx || !ctx.refs || !ctx.refs.length) return [];
@@ -2587,6 +2625,17 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       if (ctx && ctx.minLen && raw.length < ctx.minLen) {
         issues.push(`gli appunti sono ${TOO_SHORT_TAG} (${raw.length.toLocaleString('it-IT')} caratteri; per questo materiale ne servono almeno ${ctx.minLen.toLocaleString('it-IT')}): `
           + 'aggiungi nelle sezioni giuste, o in sezioni nuove, i passaggi, gli esempi, gli strumenti e i consigli della trascrizione che mancano. Non togliere nulla di ciò che c\'è');
+      }
+      const missP = missingPoints(raw, ctx);
+      if (missP.length) {
+        issues.push(`questi ${missP.length} ${MISSING_POINTS_TAG}: ${missP.slice(0, 25).map(p => '«' + p + '»').join(' ')}. `
+          + 'Aggiungili nella sezione pertinente, con le parole della lezione');
+      }
+      const inv = inventedNames(raw, ctx);
+      if (inv.length) {
+        issues.push(`questi nomi ${INVENTED_TAG}: «${inv.join('», «')}». Confrontali con il testo della lezione qui sotto: `
+          + 'se corrispondono a una parola detta dal professore (anche storpiata) o sono parole comuni, lasciali; '
+          + 'altrimenti toglili, oppure scrivi la parola sentita seguita da [?]. Non sostituirli con altri nomi');
       }
       const miss = missingRefs(raw, ctx);
       if (miss.length) {
@@ -2682,8 +2731,9 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     // una parte viene riconosciuta come miglioramento
     async function notesProblemScore(md, title, ctx) {
       const issues = await allNotesIssues(md, title, ctx);
-      const miss = missingRefs(md, ctx).length;
-      return issues.length + (miss ? miss - 1 : 0);
+      const extra = [missingRefs(md, ctx).length, missingPoints(md, ctx).length, inventedNames(md, ctx).length]
+        .reduce((a, n) => a + (n ? n - 1 : 0), 0);   // ogni elemento mancante o inventato conta uno
+      return issues.length + extra;
     }
 
     // Correzione mirata: il modello riceve solo gli appunti e restituisce solo notes_md
@@ -2695,7 +2745,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     }
 
     function qualityRetryMsg(notesMd, issues, transcript) {
-      const needsSource = !!transcript && issues.some(x => x.includes(TOO_SHORT_TAG) || x.includes(MISSING_REFS_TAG));
+      const needsSource = !!transcript && issues.some(x => x.includes(TOO_SHORT_TAG) || x.includes(MISSING_REFS_TAG) || x.includes(INVENTED_TAG));
       return 'Problemi da correggere:\n- ' + issues.join('\n- ')
         + '\n\nCambia solo ciò che i problemi indicano. Tutto il resto deve restare identico.'
         + '\n\nAPPUNTI:\n' + notesMd
@@ -2709,6 +2759,218 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       if (count(newMd, /^##\s/gm) < count(oldMd, /^##\s/gm)) return false;          // ha tolto sezioni
       if (count(newMd, /```mermaid/g) < count(oldMd, /```mermaid/g)) return false;  // ha tolto schemi
       return (await notesProblemScore(newMd, title, ctx)) < (await notesProblemScore(oldMd, title, ctx));   // deve migliorare
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    //  GENERAZIONE IN PIÙ PASSAGGI (trascrizioni senza PDF)
+    //  Nelle prove sulla stessa lezione una sola richiesta scriveva ~3.400 caratteri e perdeva metà
+    //  dei contenuti; elencare i punti, invece, non ne perde quasi nessuno. Quindi:
+    //  1) modello leggero, a blocchi: trascrizione rifinita + elenco dei punti + correzioni proposte
+    //  2) modello forte, UNA richiesta: solo il testo degli appunti, con tutti i punti
+    //  3) modello leggero: titolo, riassunto, flashcard, scaletta
+    //  Le correzioni dei termini le decide il codice: passano solo se la parola corretta "suona"
+    //  come quella sentita (es. corsiana → gaussiana sì, eco 5.2 → Claude 3.5 no).
+    //  Il modello forte (sul piano gratuito ~20 richieste al giorno) fa 1-2 richieste a lezione.
+    // ══════════════════════════════════════════════════════════════
+    const PIPE_BLOCK_MIN = 9000;   // caratteri per blocco
+    const PIPE_MAX_BLOCKS = 8;     // oltre, i blocchi diventano più grandi
+    const CORR_MIN_SIM = 0.6;      // somiglianza minima tra parola sentita e correzione
+
+    function splitTranscriptBlocks(text) {
+      const size = Math.max(PIPE_BLOCK_MIN, Math.ceil(text.length / PIPE_MAX_BLOCKS));
+      const out = [];
+      let i = 0;
+      while (i < text.length) {
+        let j = Math.min(text.length, i + size);
+        if (j < text.length) {   // taglio a fine frase
+          const k = Math.max(text.lastIndexOf('. ', j), text.lastIndexOf('? ', j), text.lastIndexOf('! ', j));
+          if (k > i + size * 0.6) j = k + 1;
+        }
+        out.push(text.slice(i, j).trim());
+        i = j;
+      }
+      return out.filter(Boolean);
+    }
+
+    const REFINE_SYS = `Lavori su un blocco della trascrizione automatica (riconoscimento vocale) di una lezione universitaria in italiano.
+La trascrizione contiene errori: parole storpiate, termini inglesi o tecnici sbagliati, frasi spezzate.
+
+Rispondi con TRE sezioni, esattamente con queste intestazioni:
+
+=== TESTO ===
+Il blocco riscritto in italiano corretto e leggibile, con il parlato del professore:
+- togli intercalari, ripetizioni, frasi spezzate e false partenze;
+- NON riassumere e NON togliere informazioni: esempi, nomi, numeri, strumenti, siti, consigli, avvertenze e aneddoti restano tutti;
+- NON aggiungere nulla; mantieni l'ordine.
+
+=== PUNTI ===
+Tutti i punti del blocco, uno per riga che inizia con "- ": ogni concetto, passaggio, esempio, aneddoto, strumento, sito, persona, numero, consiglio e avvertenza, anche se detto di sfuggita. Frasi complete e autosufficienti, con le parole della lezione. Escludi solo le comunicazioni organizzative (pause, orari, avvisi).
+
+=== CORREZIONI ===
+Una riga per ogni parola che secondo te è storpiata: "- sentito → corretto". Proponi la correzione solo se il termine giusto è evidente dal contesto.
+
+REGOLE SUI TERMINI (valgono per TESTO e PUNTI):
+- Le parole che sembrano storpiate restano scritte TALI E QUALI a come sono nella trascrizione, seguite da [?], anche se hai proposto una correzione: le correzioni le applica un altro passaggio.
+- Non trasformare MAI parole incerte in nomi di modelli di AI, prodotti, aziende, framework o persone che non compaiono chiaramente nel testo.`;
+
+    function parseRefineOutput(out) {
+      const sec = name => {
+        const m = String(out || '').match(new RegExp('===\\s*' + name + '\\s*===\\s*([\\s\\S]*?)(?====\\s*[A-ZÀ-Ü]+\\s*===|$)'));
+        return m ? m[1].trim() : '';
+      };
+      const lines = s => s.split('\n').map(l => l.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean);
+      const testo = sec('TESTO');
+      return {
+        testo: testo || String(out || '').trim(),   // se mancano le intestazioni si tiene tutto il testo
+        punti: lines(sec('PUNTI')),
+        correzioni: lines(sec('CORREZIONI')).map(l => l.split(/\s*(?:→|->)\s*/)).filter(p => p.length === 2)
+          .map(([s, c]) => ({ sentito: s.replace(/\[\?\]/g, '').replace(/^["«]|["»]$/g, '').trim(), corretto: c.replace(/^["«]|["»]$/g, '').trim() }))
+          .filter(x => x.sentito && x.corretto)
+      };
+    }
+
+    // Somiglianza "fonetica" semplice tra la parola sentita e la correzione proposta (0..1)
+    function corrPhon(s) {
+      return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\[\?\]/g, '')
+        .replace(/[^a-z0-9]/g, '').replace(/ph/g, 'f').replace(/[kq]/g, 'c').replace(/w/g, 'v').replace(/y/g, 'i').replace(/(.)\1+/g, '$1');
+    }
+    function levenshtein(a, b) {
+      let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+      for (let i = 1; i <= a.length; i++) {
+        const cur = [i];
+        for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+      return prev[b.length];
+    }
+    function corrSimilarity(a, b) {
+      const x = corrPhon(a), y = corrPhon(b);
+      if (!x || !y) return 0;
+      return 1 - levenshtein(x, y) / Math.max(x.length, y.length);
+    }
+    const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Sostituisce un'espressione intera (non dentro un'altra parola), con o senza [?] dopo
+    function replaceTerm(text, from, to, withMark) {
+      const re = new RegExp('(^|[^\\p{L}\\p{N}])' + escRe(from) + (withMark ? '\\s*\\[\\?\\]' : '(?:\\s*\\[\\?\\])?') + '(?![\\p{L}\\p{N}])', 'giu');
+      return text.replace(re, (m, pre) => pre + to);
+    }
+
+    // Applica solo le correzioni plausibili; le altre restano con [?]
+    function applyRefineCorrections(blocks, originalText) {
+      const accepted = [], rejected = [];
+      const seen = new Set();
+      const origSet = new Set(noteTokens(originalText));
+      for (const b of blocks) for (const c of b.correzioni) {
+        const key = (c.sentito + '→' + c.corretto).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const ok = !/\[\?\]/.test(c.corretto) && c.sentito.split(/\s+/).length <= 4 && c.corretto.split(/\s+/).length <= 4
+          && corrPhon(c.sentito) !== corrPhon(c.corretto) && corrSimilarity(c.sentito, c.corretto) >= CORR_MIN_SIM;
+        (ok ? accepted : rejected).push(c);
+      }
+      for (const b of blocks) {
+        for (const c of accepted) {
+          b.testo = replaceTerm(b.testo, c.sentito, c.corretto, false);
+          b.punti = b.punti.map(p => replaceTerm(p, c.sentito, c.corretto, false));
+        }
+        for (const c of rejected) {
+          // Se il modello ha già scritto la correzione scartata (e non è nella trascrizione), torna la parola sentita con [?]
+          const fresh = noteTokens(c.corretto).some(w => w.length >= 3 && !origSet.has(w));
+          if (!fresh) continue;
+          b.testo = replaceTerm(b.testo, c.corretto, c.sentito + ' [?]', false);
+          b.punti = b.punti.map(p => replaceTerm(p, c.corretto, c.sentito + ' [?]', false));
+        }
+      }
+      // Dubbi: le parole sentite scartate e quelle segnate con [?] nel testo
+      const doubts = new Set(rejected.map(c => c.sentito));
+      for (const b of blocks) for (const m of b.testo.matchAll(/([\p{L}\p{N}][\p{L}\p{N}'’.\-]*)\s*\[\?\]/gu)) doubts.add(m[1]);
+      return { accepted, rejected, doubts: [...doubts].slice(0, 40) };
+    }
+
+    async function pipelineRefine(text) {
+      const raw = splitTranscriptBlocks(text);
+      const blocks = [];
+      for (let i = 0; i < raw.length; i++) {
+        Prog.label('rifinitura', `Rifinitura della trascrizione (${i + 1}/${raw.length})`);
+        setOv(`Rifinitura della trascrizione: blocco ${i + 1} di ${raw.length}...`);
+        const out = await callAI(`Blocco ${i + 1} di ${raw.length}:\n\n${raw[i]}`, REFINE_SYS, { tier: 'light', json: false });
+        blocks.push(parseRefineOutput(out));
+        if (i < raw.length - 1) await sleepAbortable(500);
+      }
+      return blocks;
+    }
+
+    const PIPE_NOTES_EXTRA = `
+
+────────────────────────────────
+CONTESTO DI QUESTA RICHIESTA: scrivi SOLO gli appunti. Rispondi con JSON {"notes_md": "..."} e nient'altro: titolo, scaletta, riassunto, flashcard e diagrams li prepara un altro passaggio (ignora le istruzioni su quei campi).
+Ricevi la lezione divisa in parti: per ognuna il testo rifinito e l'ELENCO DEI PUNTI. Ogni punto dell'elenco deve comparire negli appunti: puoi raggrupparli, riformularli e impaginarli, ma non saltarne nessuno.
+Le parole con [?] restano tali e quali con [?]. Non aggiungere nomi, prodotti, esempi o spiegazioni che non sono nel testo.`;
+
+    function pipelineNotesMsg(blocks, notesItems, minLen) {
+      return `Lezione divisa in ${blocks.length} parti.`
+        + (minLen ? `\nLUNGHEZZA: notes_md di almeno ${minLen.toLocaleString('it-IT')} caratteri, senza riempitivi: lo spazio serve a includere tutti i punti.` : '')
+        + '\n\n' + (notesItems && notesItems.length ? notesBlock(notesItems) : '')
+        + blocks.map((b, i) => `### PARTE ${i + 1}\nTESTO RIFINITO:\n${b.testo}\n\nPUNTI DA INCLUDERE:\n${b.punti.map(p => '- ' + p).join('\n')}`).join('\n\n');
+    }
+
+    function pipelineMetaSys() {
+      return `Sei un assistente accademico universitario. Ricevi gli appunti completi di una lezione, in Markdown.
+Prepara i dati di contorno, ricavandoli SOLO dagli appunti (nessuna informazione nuova). Rispondi ESCLUSIVAMENTE con JSON valido:
+{
+  "title": "Titolo che dice di cosa parla la lezione",
+  "subject": "Materia (disciplina accademica riconoscibile)",
+  "key_topics": ["t1","t2","t3"],
+  "lecture_outline": {"tesi": "l'idea centrale in 1-2 frasi", "sequenza": ["argomenti in ordine"], "elenchi_numerati": ["ogni elenco di N elementi"]},
+  "diagrams": ${skillSchemiOn ? '[] (gli schemi sono già negli appunti)' : `[da 1 a 3 diagrammi, solo per processi o gerarchie presenti, in questo formato:
+    {"type":"flowchart","title":"Titolo","nodes":[{"id":"A","label":"Passo A","shape":"rect"},{"id":"B","label":"Condizione?","shape":"diamond"}],"edges":[{"from":"A","to":"B","label":""}]},
+    {"type":"mindmap","title":"Mappa","root":"Argomento","children":[{"label":"Concetto A","children":[{"label":"Dettaglio 1"}]}]}]`},
+  "summary": {"overview": "3-4 frasi", "key_points": ["p1","p2","p3","p4","p5"], "definitions": [{"term":"termine","def":"definizione"}], "difficulty": "Base|Intermedio|Avanzato", "missing_from_lecture": ""},
+  "flashcards": [{"question":"q","answer":"a"}]
+}
+Almeno 7 flashcard. Le parole con [?] negli appunti non vanno usate come risposte certe. Tutto in italiano.
+
+Disciplina:
+${getPanel()}`;
+    }
+
+    // Esegue i tre passaggi; restituisce gli appunti e il contesto per i controlli
+    async function generatePipeline(rawTr, notesItems) {
+      const srcText = normMath(compressTranscript(rawTr));
+      // 1) rifinitura + punti (leggero)
+      Prog.begin('rifinitura');
+      const blocks = await pipelineRefine(srcText);
+      const corr = applyRefineCorrections(blocks, srcText);
+      const points = blocks.flatMap(b => b.punti);
+      Prog.done('rifinitura', `${blocks.length} blocchi · ${points.length} punti · ${corr.accepted.length} correzioni`);
+      // 2) appunti (forte, una richiesta)
+      Prog.begin('appunti');
+      setOv('Il modello sta scrivendo gli appunti: con una lezione lunga può servire qualche minuto.');
+      const minLen = expectedMinNotesLen(srcText);
+      const notesOut = parseJSON(await callAI(pipelineNotesMsg(blocks, notesItems, minLen), getSys(PIPE_NOTES_EXTRA, true), { tier: 'heavy' }));
+      const notes_md = String(notesOut.notes_md || '');
+      if (!notes_md.trim()) throw new Error('appunti vuoti');
+      const genModel = _lastModel;
+      Prog.done('appunti');
+      // 3) titolo, riassunto, flashcard (leggero); se non riesce, gli appunti restano comunque
+      Prog.begin('riepilogo');
+      setOv('Preparo titolo, riassunto e flashcard...');
+      let meta = {};
+      try { meta = parseJSON(await callAI('APPUNTI:\n\n' + notes_md, pipelineMetaSys(), { tier: 'light' })) || {}; Prog.done('riepilogo'); }
+      catch (e) { if (isAbort(e)) throw e; console.warn('[riepilogo]', e.message); Prog.fail('riepilogo', 'non riuscito: restano gli appunti'); }
+      _lastModel = genModel;
+      const outline = Object.assign({}, meta.lecture_outline || {}, {
+        termini_corretti: corr.accepted.map(c => ({ sentito: c.sentito, corretto: c.corretto })),
+        dubbi: corr.doubts
+      });
+      const parsed = Object.assign({
+        title: (notes_md.match(/^##\s+(.+)$/m) || [, 'Appunti della lezione'])[1], subject: '', key_topics: [],
+        diagrams: [], summary: {}, flashcards: []
+      }, meta, { notes_md, lecture_outline: outline, pdf_alignment: '' });
+      return {
+        parsed,
+        ctx: { points, refined: blocks.map(b => b.testo).join('\n\n'), corrected: corr.accepted.map(c => c.corretto).join(' ') }
+      };
     }
 
     async function generate() {
@@ -2767,25 +3029,33 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
         const textTr = pastedTr.trim();
         const rawTr = [liveTr, textTr].filter(Boolean).join('\n\n');
         const hasTr = rawTr.length > 15, hasPdf = uploadedFiles.length > 0;
-        const wordCount = rawTr.split(/\s+/).filter(Boolean).length;
         // Una riga della casella di testo = un punto che non deve andare perso
         const notesItems = textTr ? userNoteItems(textTr) : [];
-        // Oltre 120.000 caratteri (2-3 ore di lezione) si lavora a blocchi, senza tagli silenziosi
-        const isLong = hasTr && normMath(compressTranscript(rawTr)).length > LONG_TRANSCRIPT_CHARS;
         if (!hasTr && !hasPdf && !notesItems.length) { toast('Nessun contenuto da elaborare.', 'err'); return; }
 
         await skillsReady;
-        Prog.append(isLong
-          ? [['segmenti', 'Riassunto dei segmenti'], ['unione', 'Unione degli appunti']]
+        // Trascrizione senza PDF: generazione in passaggi; con un PDF (o senza trascrizione): richiesta diretta
+        const usePipeline = hasTr && !hasPdf;
+        Prog.append(usePipeline
+          ? [['rifinitura', 'Rifinitura della trascrizione'], ['appunti', 'Scrittura degli appunti'], ['riepilogo', 'Titolo, riassunto e flashcard']]
           : [['appunti', 'Scrittura degli appunti']]);
         Prog.append([['controllo', 'Controllo qualità'], ['correzione', 'Correzione'], ['salvataggio', 'Salvataggio']]);
 
-        // 3) Appunti (modello migliore)
-        let parsed;
-        if (isLong) {
-          toast(`Elaborazione a blocchi (${wordCount.toLocaleString()} parole)...`, 'ok');
-          parsed = await generateChunked(rawTr, hasPdf, notesItems);
-        } else {
+        // 3) Appunti
+        let parsed, pipeCtx = null;
+        if (usePipeline) {
+          try {
+            const r = await generatePipeline(rawTr, notesItems);
+            parsed = r.parsed; pipeCtx = r.ctx;
+          } catch (e) {
+            if (isAbort(e) || /Chiave Gemini non valida/.test(e.message)) throw e;
+            console.warn('[passaggi] non riuscita, uso la richiesta diretta:', e.message);
+            toast('⚠ Generazione in più passaggi non riuscita (' + e.message.slice(0, 80) + '): uso la generazione diretta.', 'err');
+            for (const id of ['rifinitura', 'riepilogo']) { const st = Prog.get(id); if (st && st.state !== 'done') Prog.skip(id, 'saltato'); }
+            parsed = null;
+          }
+        }
+        if (!parsed) {
           const docChars = uploadedFiles.reduce((a, f) => a + (f.txt ? f.txt.length : 0), 0);
           if (docChars > 36000) toast('Materiale molto lungo: una parte dei documenti non verrà letta.', 'err');
           Prog.begin('appunti');
@@ -2793,15 +3063,21 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           parsed = parseJSON(await callAI(buildDirectMsg(rawTr, hasTr, hasPdf, notesItems), null, { tier: 'heavy' }));
           Prog.done('appunti');
         }
+        // Senza PDF le righe "📄 p.X:" non hanno senso (il modello le usava anche per gli appunti a mano)
+        if (!hasPdf && typeof parsed.notes_md === 'string') parsed.notes_md = parsed.notes_md.replace(/^(\s*)📄\s*p\.?\s*\d+\s*:\s*/gm, '$1');
         parsed = ensureUserNotes(parsed, notesItems);
         const genModel = _lastModel;   // prima della correzione, che può usare un altro modello
 
         // 4) Controllo qualità e, se serve, una sola correzione mirata
         Prog.begin('controllo');
         setOv('Controllo di evidenze, titoli e schemi...');
-        // Controlli di contenuto solo per le lezioni elaborate in una volta (non a blocchi)
-        const srcText = hasTr && !isLong ? normMath(compressTranscript(rawTr)) : '';
-        const qctx = buildQualityCtx(parsed, srcText);
+        // Fonti ammesse per i nomi: trascrizione, appunti a mano, PDF e correzioni accettate
+        const srcText = hasTr ? normMath(compressTranscript(rawTr)) : '';
+        const qctx = buildQualityCtx(parsed, srcText, {
+          points: pipeCtx ? pipeCtx.points : null,
+          refined: pipeCtx ? pipeCtx.refined : '',
+          extraSources: [textTr, pipeCtx ? pipeCtx.corrected : '', ...uploadedFiles.map(f => f.txt || '')]
+        });
         const issues = await allNotesIssues(parsed.notes_md, parsed.title, qctx);
         Prog.done('controllo', issues.length ? issues.length + ' punti da sistemare' : 'tutto a posto');
         if (issues.length && String(parsed.notes_md || '').trim()) {
@@ -2809,7 +3085,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           Prog.begin('correzione');
           setOv('Sistemo evidenze, titoli e schemi...');
           try {
-            const fixed = parseJSON(await callAI(qualityRetryMsg(parsed.notes_md, issues, srcText), getSysFix(), { tier: 'heavy' }));
+            const fixed = parseJSON(await callAI(qualityRetryMsg(parsed.notes_md, issues, qctx ? qctx.sourceText : srcText), getSysFix(), { tier: 'heavy' }));
             const newMd = String(fixed.notes_md || '');
             if (newMd && await acceptFix(parsed.notes_md, newMd, parsed.title, qctx)) {
               parsed.notes_md = newMd;                       // cambia solo notes_md
@@ -2890,34 +3166,6 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       if (hasTr) return 'Trascrizione lezione:\n\n' + notes + trTrunc;
       if (hasPdf) return 'Genera appunti universitari da questo materiale:\n\n' + notes + combinedDocs;
       return 'Genera appunti universitari dagli appunti dell\'utente:\n\n' + notes;
-    }
-
-    async function generateChunked(rawTr, hasPdf, notesItems) {
-      const compressed = normMath(compressTranscript(rawTr));
-      const chunks = splitChunks(compressed);
-      const tot = chunks.length;
-      const segs = [];
-      Prog.begin('segmenti');
-      for (let i = 0; i < chunks.length; i++) {
-        Prog.label('segmenti', `Riassunto dei segmenti (${i + 1}/${tot})`);
-        setOv(`Riassunto del segmento ${i + 1} di ${tot}...`);
-        const sys = SYS_CHUNK.replace(/\{N\}/g, String(i + 1)).replace(/\{TOT\}/g, String(tot));
-        // Riassunti dei segmenti: lavoro semplice, modello leggero (attese e cambi gestiti da callAI)
-        const raw = await callAI(`Segmento ${i + 1} di ${tot}:\n\n${chunks[i]}`, sys, { tier: 'light' });
-        try { segs.push(parseJSON(raw)); } catch { segs.push({ segment: i + 1, summary_text: raw.slice(0, 800), key_points: [], topics_covered: [], formulas_or_code: [] }); }
-        if (i < chunks.length - 1) await sleepAbortable(1200);
-      }
-      Prog.done('segmenti', tot + ' segmenti');
-      Prog.begin('unione');
-      setOv('Unione degli appunti dei segmenti...');
-      const pdfSec = hasPdf ? '\n\n## MATERIALE:\n' + uploadedFiles.map(f => f.name + ':\n' + f.txt.slice(0, 20000)).join('\n\n---\n\n') : '';
-      const mergeMsg = `Riassunti di ${tot} segmenti (lezione ~${Math.round(rawTr.split(/\s+/).length)} parole):\n\n`
-        + segs.map((s, i) => `### Segmento ${i + 1}:\n${(s.topics_covered || []).join(', ')}\n${(s.key_points || []).join(' | ')}\n${s.summary_text || ''}`).join('\n\n')
-        + pdfSec
-        + (notesItems && notesItems.length ? '\n\n' + notesBlock(notesItems) : '');
-      const merged = parseJSON(await callAI(mergeMsg, getSysMerge(), { tier: 'heavy' }));
-      Prog.done('unione');
-      return merged;
     }
 
     // ══════════════════════════════════════════════════════════════
