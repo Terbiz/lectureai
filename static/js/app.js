@@ -2003,7 +2003,7 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
     //   send(model, opts) → Promise<Response>      extract(json, model) → risultato (lancia se vuoto)
     async function geminiRun(tier, send, extract, opts) {
       const models = await geminiCandidates(tier);
-      const probe = !!(opts && opts.probe);
+      const probe = opts && opts.probe;
       let lastErr = null, failed = null, reason = '';
 
       for (let pass = 1; pass <= GEM_MAX_PASSES; pass++) {
@@ -2012,7 +2012,7 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
           if (failed && failed !== model) gemSwitchNotice(failed, model, reason);
           failed = null;
           // Prova rapida (solo lavori impegnativi e se ci sono alternative): evita attese di minuti
-          if (probe && model !== models[models.length - 1]) {
+          if (probe && (probe === true || probe(model)) && model !== models[models.length - 1]) {
             const why = await gemProbe(model);
             if (why) { failed = model; reason = why; lastErr = new Error(model + ': ' + why); continue; }
           }
@@ -2024,7 +2024,7 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
             let res;
             try { res = await send(model, opts); }
             catch (e) {
-              if (isAbort(e)) throw e;
+              if (isAbort(e) || e.fatal) throw e;
               lastErr = new Error(model + ': connessione non riuscita (' + e.message + ')');
               apiLog({ model, outcome: 'errore', msg: lastErr.message, ms: Date.now() - t0 });
               failed = model; reason = 'connessione non riuscita'; onlyOverload = false;
@@ -2045,7 +2045,7 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
               } catch (e) {
                 lastErr = new Error(model + ': ' + e.message);
                 apiLog({ model, ver: j.modelVersion || '', outcome: 'errore', http: res.status, msg: e.message, ms });
-                failed = model; reason = 'risposta vuota'; onlyOverload = false;
+                failed = model; reason = e.message; onlyOverload = false;
                 break;
               }
             }
@@ -2356,10 +2356,17 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
     //  TRASCRIZIONE AUDIO LUNGO (Gemini File API)
     // ══════════════════════════════════════════════════════════════
     
-    // La richiesta a Gemini può essere al massimo 20 MB e il Base64 aumenta il file di un terzo:
-    // fino a 14 MB l'audio passa dal server (/api/transcribe), oltre si carica con la File API.
-    const INLINE_AUDIO_MAX = 14 * 1024 * 1024;
-    const TRANSCRIBE_PROMPT = 'Trascrivi fedelmente questo audio. Restituisci SOLO il testo trascritto, niente commenti.';
+    // L'audio va al nostro server a pezzi piccoli (se la rete cade si riparte dall'ultimo arrivato) e
+    // da lì a Google; la trascrizione prosegue sul server e il sito chiede se è pronta.
+    const AUDIO_PIECE = 1024 * 1024;
+    const AUDIO_PIECE_TIMEOUT_MS = 120000;
+    const AUDIO_NET_GIVEUP_MS = 10 * 60 * 1000;   // rete assente: quanto si insiste prima di arrendersi
+    const AUDIO_KEEP_MS = 3 * 3600 * 1000;        // per quanto il file caricato si può riusare
+    const AUDIO_GOOGLE_MS = 48 * 3600 * 1000;     // dopo questo tempo Google lo cancella da sé
+    const AUDIO_JOB_MS = 2 * 3600 * 1000;         // per quanto il server tiene il risultato
+    const JOB_POLL_MS = 4000;
+    const INLINE_AUDIO_MAX = 14 * 1024 * 1024;    // invio diretto, solo come ripiego
+    const AUDIO_CACHE_KEY = 'lai_audio_files';
 
     function transcriptFromResponse(d) {
       const t = d && d.text !== undefined ? d.text
@@ -2368,81 +2375,234 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
       return String(t).trim();
     }
 
-    // Trascrizione di un file audio con il modello leggero (con cambio automatico se serve)
+    function audioMime(file) {
+      const t = String(file.type || '').split(';')[0].trim();
+      if (/^(audio|video)\/[a-z0-9.+-]{1,40}$/i.test(t)) return t;
+      const ext = (String(file.name || '').toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1];
+      return { mp3: 'audio/mpeg', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg', webm: 'audio/webm' }[ext] || 'audio/mp4';
+    }
+
+    // ── File già caricati, riusabili per qualche ora (per chiave e per file) ──
+    //  { id: { fp, name, mime, up, t, job, jobModel, jobT } }  up = caricamento in corso sul server
+    function audioCache() {
+      try { const o = JSON.parse(safeGet(AUDIO_CACHE_KEY) || '{}'); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; }
+    }
+    function audioCacheSet(id, patch) {
+      const all = audioCache();
+      if (patch === null) delete all[id];
+      else all[id] = Object.assign({ fp: keyFp(apiKey), t: Date.now() }, all[id], patch);
+      safeSet(AUDIO_CACHE_KEY, JSON.stringify(all));
+    }
+    function audioId(file) {
+      return keyFp(apiKey) + '-' + keyFp([file.name, file.size, file.lastModified].join('|'));
+    }
+    function audioEntry(id) {
+      const e = audioCache()[id];
+      return e && Date.now() - e.t < AUDIO_KEEP_MS ? e : null;
+    }
+    // Cancella da Google i file scaduti (serve la stessa chiave con cui sono stati caricati)
+    async function audioSweep() {
+      const all = audioCache(), now = Date.now(), fp = keyFp(apiKey);
+      for (const [id, e] of Object.entries(all)) {
+        if (!e || !(now - e.t < AUDIO_GOOGLE_MS) || (!e.name && now - e.t > AUDIO_KEEP_MS)) { audioCacheSet(id, null); continue; }
+        if (!e.name || now - e.t < AUDIO_KEEP_MS || e.fp !== fp || _genAbort) continue;
+        try {
+          const r = await fetch('/api/audio/forget', { method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey }, body: JSON.stringify({ name: e.name }) });
+          if (r.ok) audioCacheSet(id, null);
+        } catch (err) { /* si riprova al prossimo giro */ }
+      }
+    }
+    setInterval(audioSweep, 15 * 60 * 1000);
+    setTimeout(audioSweep, 20000);
+
+    function fatalError(msg, code) { const e = new Error(msg); e.fatal = true; e.code = code || ''; return e; }
+    function audioKeyError(j, status) {
+      const m = String(j.error?.message || '');
+      if (status === 401 || /API key not valid|API_KEY_INVALID|UNAUTHENTICATED/i.test(m)) return fatalError('Chiave Gemini non valida.');
+      return null;
+    }
+
+    // Richiesta al nostro server che non si arrende se la rete cade o il server si sta riavviando
+    async function audioFetch(url, init, timeoutMs) {
+      const t0 = Date.now();
+      for (let n = 0; ; n++) {
+        throwIfAborted();
+        const ctrl = new AbortController();
+        const outer = genSignal();
+        const onAbort = () => ctrl.abort();
+        if (outer) outer.addEventListener('abort', onAbort);
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs || 30000);
+        let res = null, why = '';
+        try {
+          res = await fetch(url, Object.assign({}, init, {
+            headers: Object.assign({ 'X-Api-Key': apiKey }, init && init.headers), signal: ctrl.signal
+          }));
+          const j = await res.json().catch(() => ({}));
+          // 502/504 senza corpo nostro: il server si sta riavviando
+          if (![502, 503, 504].includes(res.status)) return { status: res.status, ok: res.ok, j };
+          why = j.error?.message || 'server non raggiungibile';
+        } catch (e) {
+          if (outer && outer.aborted) throw e;
+          why = 'connessione assente o lenta';
+        } finally {
+          clearTimeout(timer);
+          if (outer) outer.removeEventListener('abort', onAbort);
+        }
+        if (Date.now() - t0 > AUDIO_NET_GIVEUP_MS) throw fatalError('connessione non riuscita (' + why + '). Riprova: si riparte da dove eri arrivato.');
+        await waitWithCountdown(Math.min(2000 * Math.pow(1.6, n), 15000), why);
+      }
+    }
+
+    // Attende un lavoro sul server. Restituisce {status, j}; null se il server non lo conosce più
+    async function waitJob(job) {
+      for (;;) {
+        const r = await audioFetch('/api/job/' + job, { method: 'GET' });
+        if (r.status === 404) return null;
+        if (!r.ok) return { status: r.status, j: r.j };
+        if (r.j.status === 'done') return { status: r.j.http, j: r.j.data || {} };
+        await new Promise(res => setTimeout(res, JOB_POLL_MS));
+        throwIfAborted();
+      }
+    }
+
+    // Carica il file (o riprende il caricamento) e restituisce il riferimento del file su Google
+    async function uploadAudioToGemini(file) {
+      const id = audioId(file);
+      const have = audioEntry(id);
+      if (have && have.name) return { name: have.name, mime: have.mime };
+      if (!have) audioCacheSet(id, null);
+      const t0 = Date.now();
+      let up = (have && have.up) || '', received = 0;
+      for (let restart = 0; restart < 4; restart++) {
+        if (up) {
+          const q = await audioFetch('/api/audio/' + up, { method: 'GET' });
+          if (q.ok) received = q.j.received; else up = '';
+        }
+        if (!up) {
+          const s = await audioFetch('/api/audio/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ size: file.size, mime: audioMime(file), name: file.name }) });
+          if (!s.ok) throw audioKeyError(s.j, s.status) || fatalError(s.j.error?.message || 'caricamento non avviato', 'UPLOAD');
+          up = s.j.id; received = 0;
+          audioCacheSet(id, { up, t: Date.now() });
+        }
+        let lost = false, stuck = 0;
+        while (received < file.size) {
+          Prog.note('Caricamento ' + Math.floor(received / file.size * 100) + '% di ' + (file.size / 1048576).toFixed(1) + ' MB');
+          const r = await audioFetch('/api/audio/' + up + '?offset=' + received, {
+            method: 'POST', headers: { 'Content-Type': 'application/octet-stream' },
+            body: file.slice(received, received + AUDIO_PIECE)
+          }, AUDIO_PIECE_TIMEOUT_MS);
+          if (r.status === 404) { lost = true; break; }
+          if (typeof r.j.received === 'number' && (r.ok || r.status === 409)) {
+            stuck = r.j.received > received ? 0 : stuck + 1;
+            if (stuck > 5) throw fatalError('caricamento bloccato', 'UPLOAD');
+            received = r.j.received;
+            continue;
+          }
+          throw fatalError(r.j.error?.message || 'caricamento non riuscito (' + r.status + ')', 'UPLOAD');
+        }
+        if (lost) { up = ''; continue; }   // server riavviato: si ricomincia
+
+        Prog.note('Invio del file a Gemini...');
+        let out = null;
+        for (let n = 0; n < 3; n++) {
+          const f = await audioFetch('/api/audio/' + up + '/finish', { method: 'POST' });
+          if (!f.ok) break;
+          out = await waitJob(f.j.job);
+          if (!out || out.status < 500) break;
+          if (n < 2) await waitWithCountdown(5000, 'Invio a Gemini non riuscito');
+        }
+        if (!out) { up = ''; continue; }
+        if (out.status !== 200) {
+          const msg = out.j.error?.message || 'HTTP ' + out.status;
+          apiLog({ model: 'File API', outcome: 'errore', http: out.status, msg: msg.slice(0, 300), ms: Date.now() - t0 });
+          throw audioKeyError(out.j, out.status) || fatalError('invio a Gemini non riuscito: ' + msg.slice(0, 200), 'UPLOAD');
+        }
+        const ref = out.j.file;
+        audioCacheSet(id, { name: ref.name, mime: ref.mime, up: '', t: Date.now() });
+        apiLog({ model: 'File API', outcome: 'ok', http: 200, ms: Date.now() - t0, msg: 'caricato ' + (file.size / 1048576).toFixed(1) + ' MB' });
+        Prog.note('');
+        return ref;
+      }
+      throw fatalError('caricamento interrotto più volte: riprova tra qualche minuto', 'UPLOAD');
+    }
+
+    // Trascrizione di un file audio: modello leggero, poi gli altri se serve (stesso file già caricato)
     async function transcribeAudioFile(file) {
-      if (file.size <= INLINE_AUDIO_MAX) {
-        return geminiRun('audio', model => {
+      const id = audioId(file);
+      let partial = '';
+      const extract = j => {
+        const t = transcriptFromResponse(j);
+        const fin = j.candidates?.[0]?.finishReason;
+        if (fin && fin !== 'STOP') {
+          if (t.length > partial.length) partial = t;
+          throw new Error('trascrizione interrotta (' + fin + ')');
+        }
+        return t;
+      };
+      const asResponse = (status, j) => ({ ok: status >= 200 && status < 300, status, json: async () => j });
+
+      for (let round = 0; ; round++) {
+        let ref;
+        try { ref = await uploadAudioToGemini(file); }
+        catch (e) {
+          // Ripiego per i file piccoli se il caricamento non è possibile
+          if (e.code === 'UPLOAD' && file.size <= INLINE_AUDIO_MAX) return transcribeInline(file, extract, () => partial);
+          throw e;
+        }
+        const send = async model => {
+          let lost = 0;
+          for (;;) {
+            // Una trascrizione già avviata con questo modello (pagina ricaricata, rete caduta) si riprende
+            const e = audioEntry(id) || {};
+            let job = e.job && e.jobModel === model && Date.now() - e.jobT < AUDIO_JOB_MS ? e.job : '';
+            if (!job) {
+              const s = await audioFetch('/api/transcribe/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ model, name: ref.name, mime: ref.mime }) });
+              if (!s.ok) return asResponse(s.status, s.j);
+              job = s.j.job;
+              audioCacheSet(id, { job, jobModel: model, jobT: Date.now() });
+            }
+            Prog.note('Trascrizione in corso sul server');
+            const out = await waitJob(job);
+            Prog.note('');
+            if (!out && lost++ < 2) { audioCacheSet(id, { job: '' }); continue; }   // server riavviato
+            if (!out) return asResponse(503, { error: { message: 'trascrizione persa dal server' } });
+            const st = out.j.error?.status;
+            if (out.status !== 200 || out.j.candidates?.[0]?.finishReason !== 'STOP') audioCacheSet(id, { job: '' });
+            if (st === 'FILE_GONE' || st === 'FILE_BAD') throw fatalError(out.j.error.message, st);
+            return asResponse(out.status, out.j);
+          }
+        };
+        try { return await geminiRun('audio', send, extract, { probe: m => !/lite/.test(m) }); }
+        catch (e) {
+          if (e.code === 'FILE_GONE' || e.code === 'FILE_BAD') {
+            audioCacheSet(id, null);
+            if (e.code === 'FILE_GONE' && round < 1) continue;   // sparito da Google: si ricarica una volta
+          }
+          if (!isAbort(e) && partial) return audioPartial(partial);
+          throw e;
+        }
+      }
+    }
+    function audioPartial(text) {
+      toast('⚠ La trascrizione dell\'audio potrebbe essere incompleta: controlla la fine del testo.', 'err');
+      return text;
+    }
+    async function transcribeInline(file, extract, getPartial) {
+      try {
+        return await geminiRun('audio', model => {
           const fd = new FormData();
           fd.append('audio', file, file.name);
           fd.append('key', apiKey);
           fd.append('model', model);
           return fetch('/api/transcribe', { method: 'POST', body: fd, signal: genSignal() });
-        }, transcriptFromResponse);
+        }, extract, { probe: m => !/lite/.test(m) });
+      } catch (e) {
+        if (!isAbort(e) && getPartial()) return audioPartial(getPartial());
+        throw e;
       }
-      Prog.note('Caricamento del file su Gemini (può richiedere qualche minuto)...');
-      const fileUri = await uploadAudioToGemini(file);
-      Prog.note('');
-      const mimeType = file.type || 'audio/mp4';
-      return geminiRun('audio', model => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: TRANSCRIBE_PROMPT }, { fileData: { mimeType, fileUri } }] }],
-          generationConfig: { temperature: 0.2 }
-        }),
-        signal: genSignal()
-      }), transcriptFromResponse);
-    }
-
-    async function uploadAudioToGemini(file) {
-      throwIfAborted();
-      const initRes = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
-        method: 'POST',
-        headers: {
-          'x-goog-api-key': apiKey,
-          'X-Goog-Upload-Protocol': 'resumable',
-          'X-Goog-Upload-Command': 'start',
-          'X-Goog-Upload-Header-Content-Length': String(file.size),
-          'X-Goog-Upload-Header-Content-Type': file.type || 'audio/mp4',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ file: { display_name: file.name } }),
-        signal: genSignal()
-      });
-
-      if (!initRes.ok) {
-        const err = await initRes.text();
-        apiLog({ model: 'File API', outcome: 'errore', http: initRes.status, msg: err.slice(0, 300) });
-        if (/API key not valid|API_KEY_INVALID|UNAUTHENTICATED/i.test(err)) throw new Error('Chiave Gemini non valida: incolla la chiave nel campo in alto e premi Salva.');
-        throw new Error('Inizializzazione upload fallita: ' + err.slice(0, 200));
-      }
-
-      const uploadUrl = initRes.headers.get('X-Goog-Upload-URL');
-      if (!uploadUrl) throw new Error('URL di upload non ricevuto da Gemini');
-
-      const t0 = Date.now();
-      const uploadRes = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'X-Goog-Upload-Command': 'upload, finalize',
-          'X-Goog-Upload-Offset': '0',
-          'Content-Length': String(file.size),
-          'Content-Type': file.type || 'audio/mp4'
-        },
-        body: file,
-        signal: genSignal()
-      });
-
-      if (!uploadRes.ok) {
-        const err = await uploadRes.text();
-        apiLog({ model: 'File API', outcome: 'errore', http: uploadRes.status, msg: err.slice(0, 300), ms: Date.now() - t0 });
-        throw new Error('Upload file fallito: ' + err.slice(0, 200));
-      }
-
-      const uploadData = await uploadRes.json();
-      apiLog({ model: 'File API', outcome: 'ok', http: uploadRes.status, ms: Date.now() - t0,
-        msg: 'caricato ' + (file.size / 1048576).toFixed(1) + ' MB' });
-      return uploadData.file.uri;
     }
 
     // ══════════════════════════════════════════════════════════════

@@ -5,4 +5,6 @@
 timeout = 600
 graceful_timeout = 30
 # Più richieste in parallelo (es. elenco modelli mentre è in corso una generazione)
-threads = 4
+threads = 8
+# Un solo processo: i caricamenti e le trascrizioni in corso vivono nella sua memoria
+workers = 1
