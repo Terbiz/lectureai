@@ -80,7 +80,6 @@
       return t.replace(/\s{2,}/g, ' ').trim();
     }
 
-    const LONG_TRANSCRIPT_CHARS = 120000;
     const WORDS_PER_CHUNK = 1500;
     function splitChunks(text) {
       const words = text.split(/\s+/);
@@ -99,7 +98,7 @@
     // ══════════════════════════════════════════════════════════════
     //  STATE
     // ══════════════════════════════════════════════════════════════
-    let recObj = null, isRec = false, finalTr = '', interimTr = '', pastedTr = '', tmode = 'live';
+    let isRec = false, finalTr = '', interimTr = '', pastedTr = '', tmode = 'live';
     let _lastSRActivity = 0, _srRestartFails = 0, _srWatchdog = null;
     let timerSec = 0, timerInt = null, mathDet = false;
     let uploadedFiles = [];
@@ -117,33 +116,6 @@
     let SKILL_TEXT = {};
     let skillSchemiOn = safeGet(SKILL_SCHEMI_KEY) === 'true';
     let skillsReady = Promise.resolve();
-
-    // Gestione sospensione pagina (iPad/iPhone)
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') {
-    if (isRec && recObj) {
-      console.log('[SR] Pagina visibile, tentativo di riavvio...');
-      try {
-        recObj.stop();
-      } catch(e) {}
-      
-      setTimeout(() => {
-        if (isRec) {
-          try {
-            recObj.start();
-            toast('Trascrizione riavviata automaticamente', 'ok');
-          } catch(e) {
-            console.warn('[SR] Riavvio fallito dopo visibilitychange:', e);
-          }
-        }
-      }, 500);
-    }
-  } else {
-    if (isRec) {
-      console.log('[SR] Pagina in background, la trascrizione potrebbe fermarsi');
-    }
-  }
-});
 
     // Avviso prima di uscire: se c'è una registrazione in corso o una bozza di trascrizione
     window.addEventListener('beforeunload', (e) => {
@@ -277,8 +249,8 @@ document.addEventListener('visibilitychange', () => {
       // Non svuotare una casella che il browser ha già ripristinato da solo
       const tp = document.getElementById('tpaste');
       if (!textTxt.trim() && tp && tp.value.trim()) textTxt = tp.value;
-      finalTr = liveTxt;
-      interimTr = interimTxt;
+      finalTr = liveTxt + (interimTxt.trim() ? (liveTxt && !/\s$/.test(liveTxt) ? ' ' : '') + interimTxt.trim() + ' ' : '');
+      interimTr = '';
       pastedTr = textTxt;
       if (tp) tp.value = textTxt;
       renderTbox();
@@ -873,10 +845,7 @@ document.addEventListener('visibilitychange', () => {
       const words = finalTr.trim().split(/\s+/).filter(Boolean).length;
       const badge = document.getElementById('tkBadge');
       if (words > 9000) {
-        badge.innerHTML = `⚠ Trascrizione lunga (${words.toLocaleString()} parole) — elaborazione a blocchi`;
-        badge.classList.add('on');
-      } else if (words > 7000) {
-        badge.innerHTML = `${words.toLocaleString()} parole — vicino alla soglia per l'elaborazione a blocchi`;
+        badge.textContent = `Trascrizione lunga (${words.toLocaleString()} parole): la generazione può richiedere qualche minuto`;
         badge.classList.add('on');
       } else badge.classList.remove('on');
     }
@@ -886,25 +855,9 @@ document.addEventListener('visibilitychange', () => {
     // ══════════════════════════════════════════════════════════════
     document.addEventListener('DOMContentLoaded', () => {
       const sel = document.getElementById('langSel');
-      if (sel) {
-        sel.addEventListener('change', () => {
-          if (isRec) {
-            console.log('[SR] Lingua cambiata durante la registrazione:', sel.value);
-          }
-          try {
-            if (recObj) {
-              try { recObj.stop(); } catch(_) {}
-              try { recObj.onend = null; recObj.onerror = null; recObj.onresult = null; } catch(_) {}
-            }
-            recObj = null;
-            buildRecObj();
-            console.log('[SR] Oggetto ricreato con lingua:', sel.value);
-          } catch (e) {
-            console.warn('[SR] Errore ricreando oggetto:', e);
-          }
-        });
-      }
+      if (sel) sel.addEventListener('change', () => { if (isRec) srEnd(); });   // riparte da sola con la lingua nuova
     });
+
     function toggleRec() { isRec ? pauseRec() : startRec(); }
 
     async function startRec() {
@@ -927,9 +880,13 @@ document.addEventListener('visibilitychange', () => {
         toast('Su Safari/iPad: tieni la pagina in primo piano. Se esci dal browser la trascrizione potrebbe interrompersi.', 'ok');
       }
 
-      if (!_micStream) {
+      const isMobile = _srIOS || /Android/i.test(navigator.userAgent);
+      if (!_micStream && !_micChecked) {
         try {
           _micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          // Su tablet e telefoni il microfono non si può tenere in due: ottenuto il permesso si libera
+          // subito, così resta tutto al riconoscimento vocale
+          if (isMobile) { _micStream.getTracks().forEach(t => t.stop()); _micStream = null; _micChecked = true; }
         } catch (err) {
           if (err.name === 'NotAllowedError')
             toast('Permesso microfono negato. Clicca il lucchetto in alto a sinistra → Microfono → Consenti.', 'err');
@@ -941,7 +898,7 @@ document.addEventListener('visibilitychange', () => {
         }
       }
 
-      const track = _micStream.getAudioTracks()[0];
+      const track = _micStream ? _micStream.getAudioTracks()[0] : null;
       if (track && !track.onended) {
         track.onended = () => {
           if (isRec) {
@@ -962,129 +919,234 @@ document.addEventListener('visibilitychange', () => {
       startTimer();
       startSRWatchdog();
 
-      if (!recObj) buildRecObj();
-      try { recObj.start(); } catch (e) { console.warn('[SR start]', e.message); }
+      _srDenied = 0;
+      srStart();   // se la sessione precedente si sta ancora chiudendo, parte appena finisce
     }
 
-    function buildRecObj() {
+    // ══════════════════════════════════════════════════════════════
+    //  MOTORE DELLA REGISTRAZIONE
+    //  Regola: una parola comparsa sullo schermo non si butta mai. O il browser la conferma, o viene
+    //  salvata così com'è quando la sessione finisce (pausa, stop, blocco, cambio lingua o scheda).
+    //  Ogni avvio del riconoscimento è una "sessione"; i risultati di una sessione chiusa si ignorano.
+    // ══════════════════════════════════════════════════════════════
+    const SR_STUCK_MS = 25000;        // nessun segnale dal browser per tanto tempo = riconoscimento bloccato
+    const SR_STOP_WAIT_MS = 1500;     // attesa della fine dopo uno stop, poi si chiude a forza
+    let _srSession = null;            // sessione attiva o in chiusura
+    let _srRetryTimer = null;         // riavvio programmato
+    let _srEverStarted = false;
+    let _srDenied = 0;                // rifiuti consecutivi del microfono
+    let _micChecked = false;          // permesso già ottenuto (tablet e telefoni)
+    const _srIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+    function srWords(t) { return normForMatch(t).match(/[a-z0-9]+/g) || []; }
+
+    // Il testo provvisorio "prev" è andato perso passando a "next"? Sì se next è vuoto, oppure se next
+    // parla d'altro (meno del 30% delle parole in comune). Le normali revisioni di poche parole non contano.
+    function srWasLost(prev, next) {
+      const p = srWords(prev);
+      if (!p.length) return false;
+      const n = new Set(srWords(next));
+      if (!n.size) return true;
+      return p.length >= 4 && p.filter(x => n.has(x)).length / p.length < 0.3;
+    }
+
+    // Aggiunge testo definitivo alla trascrizione (variabile e casella)
+    function srCommit(text) {
+      const t = String(text || '').replace(/\s+/g, ' ').trim();
+      if (!t) return;
+      const chunk = (finalTr && !/\s$/.test(finalTr) ? ' ' : '') + t + ' ';
+      finalTr += chunk;
+      if (hasMath(t)) { mathDet = true; document.getElementById('mathBadge').classList.add('on'); }
+      appendFinalToTbox(chunk);
+    }
+
+    function srShowInterim(s) {
+      interimTr = s ? Object.keys(s.interim).map(Number).sort((a, b) => a - b).map(i => s.interim[i].trim()).filter(Boolean).join(' ') : '';
+      updateInterimTbox(interimTr);
+    }
+
+    // Salva come definitivo il testo provvisorio rimasto nella sessione
+    function srFlush(s) {
+      if (!s) return;
+      const left = Object.keys(s.interim).map(Number).sort((a, b) => a - b).map(i => s.interim[i].trim()).filter(Boolean).join(' ');
+      s.interim = {};
+      interimTr = '';
+      updateInterimTbox('');
+      srCommit(left);
+    }
+
+    function srOnResult(s, e) {
+      _lastSRActivity = Date.now(); _srRestartFails = 0;
+      const len = e.results.length;
+      const now = {};         // testo provvisorio dopo questo evento
+      const finals = [];
+      for (let i = 0; i < len; i++) {
+        const r = e.results[i];
+        const t = (r[0] && r[0].transcript) || '';
+        if (r.isFinal) {
+          if (!s.done.has(i)) { s.done.add(i); finals.push([i, t]); }
+        } else if (!s.done.has(i) && t.trim()) now[i] = t;
+      }
+      const everything = finals.map(f => f[1]).concat(Object.values(now)).join(' ');
+      // Per ogni testo provvisorio di prima: è stato confermato o aggiornato, oppure è sparito?
+      for (const k of Object.keys(s.interim)) {
+        const i = +k;
+        const fin = finals.find(f => f[0] === i);
+        const next = fin ? fin[1] : (now[i] || '');
+        if (srWasLost(s.interim[i], next) && srWasLost(s.interim[i], everything)) {
+          console.warn('[SR] testo provvisorio salvato:', s.interim[i].trim().slice(0, 60));
+          srCommit(s.interim[i]);
+        }
+      }
+      for (const f of finals) srCommit(f[1]);
+      s.interim = now;
+      srShowInterim(s);
+      chkBtn();
+    }
+
+    function srSetState(live) {
+      if (!isRec) return;
+      document.getElementById('recLbl').textContent = live ? 'In Registrazione...' : 'Riconnessione...';
+    }
+
+    function srSchedule(ms) {
+      clearTimeout(_srRetryTimer);
+      _srRetryTimer = setTimeout(srStart, ms);
+    }
+
+    // Avvia una sessione nuova. Se la precedente si sta ancora chiudendo, parte appena finisce.
+    function srStart() {
+      clearTimeout(_srRetryTimer); _srRetryTimer = null;
+      if (!isRec || _srSession) return;
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      recObj = new SR();
-      recObj.lang = document.getElementById('langSel').value;
-      recObj.continuous = true; recObj.interimResults = true; recObj.maxAlternatives = 1;
-
-      recObj.onresult = (e) => {
-        _lastSRActivity = Date.now(); _srRestartFails = 0;
-        let newFinal = '';
-        interimTr = '';
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          const t = e.results[i][0].transcript;
-          if (e.results[i].isFinal) {
-            newFinal += t + ' ';
-            if (hasMath(t)) { mathDet = true; document.getElementById('mathBadge').classList.add('on'); }
-          } else interimTr += t;
-        }
-        if (newFinal) {
-          finalTr += newFinal;
-          appendFinalToTbox(newFinal);
-        }
-        updateInterimTbox(interimTr);
-        chkBtn();
-      };
-
-      recObj.onerror = (e) => {
-        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-          isRec = false;
-          stopSRWatchdog();
-          document.getElementById('recBtn').classList.remove('on');
-          document.getElementById('recLbl').textContent = 'Inizia Registrazione';
-          document.getElementById('stopBtn').style.display = 'none';
-          document.getElementById('tmr').classList.remove('on');
-          stopTimer();
-          toast('Permesso revocato. Aggiorna la pagina e riprova.', 'err');
-        } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
-          console.warn('[SR]', e.error);
-        }
-      };
-
-      const isSafariIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-
-      recObj.onend = () => {
-        if (!isRec) return;
-
-        if (interimTr && interimTr.trim()) {
-          const pending = interimTr.trim() + ' ';
-          finalTr += pending;
-          appendFinalToTbox(pending);
-          interimTr = '';
-          updateInterimTbox('');
-          chkBtn();
-        }
-
-        const restartDelay = isSafariIOS ? 1200 : 300;
-
-        setTimeout(() => {
-          if (!isRec) return;
-          try {
-            recObj.start();
-            _srRestartFails = 0;
-          } catch (err) {
-            _srRestartFails++;
-            if (_srRestartFails >= 3) {
-              console.warn('[SR] ricreo oggetto dopo riavvii falliti');
-              try { recObj.onend = null; recObj.onerror = null; recObj.onresult = null; } catch (_) { }
-              buildRecObj();
-              try { recObj.start(); } catch (_) { }
-              _srRestartFails = 0;
-            }
-          }
-        }, restartDelay);
-      };
+      const rec = new SR();
+      const s = { rec, interim: {}, done: new Set(), closed: false, killTimer: null };
+      rec.lang = document.getElementById('langSel').value;
+      rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 1;
+      const alive = () => { if (!s.closed) _lastSRActivity = Date.now(); };
+      rec.onstart = () => { alive(); _srEverStarted = true; _srRestartFails = 0; srSetState(true); };
+      rec.onaudiostart = rec.onsoundstart = rec.onspeechstart = rec.onsoundend = rec.onspeechend = alive;
+      rec.onresult = e => { if (!s.closed) srOnResult(s, e); };
+      rec.onerror = e => { if (!s.closed) srOnError(s, e); };
+      rec.onend = () => srClose(s);
+      _srSession = s;
+      _lastSRActivity = Date.now();
+      try { rec.start(); }
+      catch (err) {
+        // Avvio rifiutato: si riprova, con attese crescenti, finché la registrazione è attiva
+        console.warn('[SR start]', err.message);
+        s.closed = true;
+        _srSession = null;
+        _srRestartFails++;
+        srSetState(false);
+        srSchedule(Math.min(300 * Math.pow(2, _srRestartFails - 1), 5000));
+      }
     }
 
+    // Fine di una sessione (dal browser o forzata): il testo rimasto si salva, poi si riparte se serve
+    function srClose(s) {
+      if (s.closed) return;
+      s.closed = true;
+      clearTimeout(s.killTimer);
+      srFlush(s);
+      if (_srSession === s) _srSession = null;
+      chkBtn();
+      if (isRec) {
+        // Se le sessioni finiscono subito una dopo l'altra (es. rete assente) le attese crescono
+        const fast = Date.now() - _lastSRActivity < 500 && s.failed;
+        _srRestartFails = fast ? _srRestartFails + 1 : 0;
+        if (s.failed) srSetState(false);
+        if (_srIOS && document.hidden) return;   // sull'iPad in secondo piano non può ripartire: riparte al ritorno
+        srSchedule(s.failed ? Math.min(500 * Math.pow(2, _srRestartFails), 8000) : (_srIOS ? 400 : 100));
+      }
+    }
+
+    // Chiude la sessione attiva con garbo (il browser consegna le ultime parole); se non risponde, a forza
+    function srEnd() {
+      const s = _srSession;
+      if (!s || s.closed || s.killTimer) return;
+      s.killTimer = setTimeout(() => {
+        try { s.rec.abort(); } catch (_) { }
+        srClose(s);
+      }, SR_STOP_WAIT_MS);
+      try { s.rec.stop(); } catch (_) { srClose(s); }
+    }
+
+    function srOnError(s, e) {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        s.failed = true;
+        // Dopo un'interruzione (pagina in secondo piano) l'iPad può rifiutare un riavvio: si riprova qualche volta
+        if (_srEverStarted && (document.hidden || _srDenied < 3)) { _srDenied++; return; }
+        srStopUi();
+        srEnd();   // se il browser non chiude la sessione, la chiude il sito (salvando il testo)
+        toast('Il microfono non è più disponibile. Controlla il permesso e premi di nuovo Registra: il testo è salvo.', 'err');
+      } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
+        s.failed = true;
+        console.warn('[SR]', e.error);
+      }
+    }
+    function srStopUi() {
+      isRec = false;
+      clearTimeout(_srRetryTimer); _srRetryTimer = null;
+      stopSRWatchdog();
+      document.getElementById('recBtn').classList.remove('on');
+      document.getElementById('recLbl').textContent = 'Inizia Registrazione';
+      document.getElementById('stopBtn').style.display = 'none';
+      document.getElementById('tmr').classList.remove('on');
+      stopTimer();
+    }
+
+    // Controllo periodico: se il riconoscimento è fermo o muto da troppo tempo, riparte da solo
     function startSRWatchdog() {
       stopSRWatchdog();
       _srWatchdog = setInterval(() => {
-        if (!isRec) return;
-        const silentFor = Date.now() - _lastSRActivity;
-        if (silentFor > 25000) {
+        if (!isRec || (_srIOS && document.hidden)) return;
+        if (!_srSession && !_srRetryTimer) { srStart(); return; }
+        if (_srSession && Date.now() - _lastSRActivity > SR_STUCK_MS) {
+          console.warn('[SR] nessun segnale: riavvio');
           _lastSRActivity = Date.now();
-          toast('Trascrizione bloccata, riavvio automatico in corso...', 'ok');
-          try { recObj.stop(); } catch (_) { }
-          try { recObj.onend = null; recObj.onerror = null; recObj.onresult = null; } catch (_) { }
-          buildRecObj();
-          setTimeout(() => { if (isRec) { try { recObj.start(); } catch (_) { } } }, 300);
+          srSetState(false);
+          srEnd();
         }
-      }, 8000);
+      }, 4000);
     }
     function stopSRWatchdog() {
       if (_srWatchdog) { clearInterval(_srWatchdog); _srWatchdog = null; }
     }
 
+    // Cambio scheda o app. Uscendo: si salva subito il testo. Tornando: la registrazione NON viene interrotta
+    // se è ancora viva; riparte solo se si è fermata (sull'iPad il sistema la ferma senza avvisare).
+    let _hiddenAt = 0;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') {
+        _hiddenAt = Date.now();
+        saveTranscriptBackup();
+        return;
+      }
+      if (!isRec) return;
+      _srDenied = 0;
+      const away = Date.now() - _hiddenAt;
+      if (!_srSession) srStart();
+      else if (_srIOS && away > 3000 && _lastSRActivity < _hiddenAt + 1500) srEnd();   // muta da quando sei uscito
+    });
+    window.addEventListener('pagehide', () => { try { saveTranscriptBackup(); } catch (_) { } });
+
     function pauseRec() {
       if (!isRec) return;
       isRec = false;
+      clearTimeout(_srRetryTimer); _srRetryTimer = null;
       stopSRWatchdog();
-      if (recObj) { try { recObj.stop(); } catch (_) { } }
+      srEnd();
       document.getElementById('recBtn').classList.remove('on');
       document.getElementById('recLbl').textContent = 'Riprendi';
       stopTimer();
     }
 
     function stopRec() {
-      if (interimTr && interimTr.trim() && !document.getElementById('tbox').querySelector('.tbox-ph')) {
-        finalTr += interimTr + ' ';
-        interimTr = '';
-        renderTbox();
-      }
-      isRec = false;
-      stopSRWatchdog();
-      if (recObj) { try { recObj.stop(); } catch (_) { } }
-      document.getElementById('recBtn').classList.remove('on');
-      document.getElementById('recLbl').textContent = 'Inizia Registrazione';
-      document.getElementById('stopBtn').style.display = 'none';
-      document.getElementById('tmr').classList.remove('on');
-      stopTimer(); chkBtn();
+      srStopUi();
+      srEnd();
+      chkBtn();
     }
 
     function renderTbox() {
@@ -1144,6 +1206,7 @@ document.addEventListener('visibilitychange', () => {
       if (tmode !== 'live') return;
       const tbox = document.getElementById('tbox');
       let inter = tbox.querySelector('.interim');
+      if (text) { const ph = tbox.querySelector('.tbox-ph'); if (ph) ph.remove(); }
       if (!text) {
         if (inter) inter.textContent = '';
         return;
@@ -1174,6 +1237,7 @@ document.addEventListener('visibilitychange', () => {
       finalTr = '';
       interimTr = '';
       pastedTr = '';
+      if (_srSession) _srSession.interim = {};
       // Svuota anche la casella Testo: altrimenti il testo visibile tornerebbe nella generazione
       const tp = document.getElementById('tpaste');
       if (tp) tp.value = '';
@@ -1467,8 +1531,12 @@ document.addEventListener('visibilitychange', () => {
       if (!entry) return;
       lastData = entry.data;
       currentLessonId = entry.id;
-      if (entry.transcript) { finalTr = entry.transcript; interimTr = ''; renderTbox(); }
-      safeRemove(TRANS_BACKUP_KEY);
+      const draft = (finalTr + ' ' + interimTr).trim();
+      const savedDraft = !draft || hist.some(h => String(h.transcript || '').trim() === draft);
+      if (!isRec && !_srSession && savedDraft) {
+        if (entry.transcript) { finalTr = entry.transcript; interimTr = ''; renderTbox(); }
+        safeRemove(TRANS_BACKUP_KEY);
+      } else if (!savedDraft) toast('La trascrizione non ancora salvata resta nella scheda Registra.', 'ok');
       const lbl = document.getElementById('histDropdownLabel');
       if (lbl) lbl.textContent = entry.title || 'Cronologia appunti';
       closeAllDropdowns();
@@ -1571,7 +1639,7 @@ Schema JSON (rispetta quest'ordine dei campi):
 - Hai a disposizione tutta la sintassi di Obsidian descritta nelle skill (evidenze colorate, callout, tabelle, frecce, note a piè di pagina, link, tag, formule, codice, schemi). Usa ogni strumento quando rende gli appunti più chiari, scegliendolo come indicano le skill.
 - Scrivi in Markdown; l'HTML solo nei casi previsti dalla skill comandi-markdown.
 - Codice in blocchi solo per materie tecniche. Formule LaTeX solo per formule presenti nella lezione: inline $...$, display $$...$$. Nel JSON ogni backslash va raddoppiato (es. \\\\frac).
-- Riferimenti al PDF: una riga che inizia con 📄 p.X: ...
+- Riferimenti al PDF (solo se è stato fornito un PDF): una riga che inizia con 📄 p.X: ...
 
 ═══ 3. ALTRI CAMPI ═══
 - diagrams: [] se sotto ci sono le skill degli schemi (gli schemi vanno in notes_md come blocchi mermaid). Altrimenti da 1 a 3 diagrammi, solo per processi o gerarchie presenti nella lezione.
@@ -1671,10 +1739,14 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
     function getPanel() {
       return customPanel || PRESET_PANELS[activePreset] || PRESET_PANELS[DEFAULT_PRESET];
     }
-    // extra: istruzioni aggiuntive (es. unione dei segmenti), inserite prima del controllo finale
-    function getSys(extra) {
+    // extra: istruzioni aggiuntive, inserite prima del controllo finale.
+    // notesOnly: la richiesta scrive solo gli appunti (i punti dell'elenco sostituiscono la scaletta)
+    function getSys(extra, notesOnly) {
+      const check = notesOnly
+        ? FINAL_CHECK.replace(/1\. lecture_outline[^\n]*/, '1. Ogni punto dell\'elenco ricevuto compare negli appunti.')
+        : FINAL_CHECK;
       return BASE_SYS.replace('{DISCIPLINE_PANEL}', getPanel()) + getSkillsBlock() + (extra || '')
-        + FINAL_CHECK + (skillSchemiOn ? FINAL_CHECK_SCHEMI : '');
+        + check + (skillSchemiOn ? FINAL_CHECK_SCHEMI : '');
     }
 
     async function loadSkills() {
@@ -1698,26 +1770,6 @@ Adatta "key_points" per riflettere decisioni e azioni, non solo concetti teorici
       skillSchemiOn = !!document.getElementById('skSchemi').checked;
       safeSet(SKILL_SCHEMI_KEY, String(skillSchemiOn));
     }
-    function getSysMerge() {
-      return getSys(`
-
-────────────────────────────────
-CONTESTO: stai UNENDO gli appunti di più segmenti della stessa lezione in UN UNICO documento con lo schema JSON descritto sopra.
-- notes_md è obbligatorio ed è il corpo completo degli appunti in Markdown: sezioni ##, mai HTML per i titoli.
-- Compila lecture_outline sull'intera lezione; la sequenza segue l'ordine dei segmenti.
-- Non perdere nulla: ogni esempio, nome proprio, numero, sigla o aneddoto di un segmento resta negli appunti finali. Se due segmenti trattano lo stesso argomento, uniscili senza togliere esempi.
-- Se i segmenti descrivono N livelli, fasi o tipi, negli appunti finali ce ne sono N.
-- Flashcard: almeno 10.`);
-    }
-    // ══════════════════════════════════════════════════════════════
-    //  PROMPT SEGMENTO (usato per il chunking di trascrizioni lunghe)
-    // ══════════════════════════════════════════════════════════════
-    const SYS_CHUNK = `Sei un assistente accademico universitario multidisciplinare.
-Stai analizzando il segmento {N} di {TOT} di una trascrizione automatica di lezione, che può contenere errori di riconoscimento vocale.
-Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
-{"segment":{N},"topics_covered":["argomenti nell'ordine in cui compaiono"],"key_points":["punto 1","punto 2"],"formulas_or_code":["formula o codice se presente"],
-"summary_text":"appunti del segmento in Markdown semplice, lunghi circa un terzo del segmento: tutti i concetti, gli esempi, i nomi propri, i numeri e gli aneddoti, nell'ordine della lezione. Nessuna evidenza e nessuno schema. Correggi i termini storpiati solo se il contesto non lascia dubbi; altrimenti scrivi la forma sentita seguita da [?]."}`;
-
     // ══════════════════════════════════════════════════════════════
     //  API CALLS — passano per il proxy Flask locale (niente CORS)
     // ══════════════════════════════════════════════════════════════
@@ -1732,7 +1784,10 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     // (il leggero scrive appunti più corti e perde dettagli). Quelli non disponibili vengono saltati.
     const GEM_TIERS = {
       heavy: ['gemini-flash-latest', 'gemini-3-flash-preview', 'gemini-3.6-flash', 'gemini-2.5-flash', 'gemini-flash-lite-latest', 'gemini-2.5-flash-lite'],
-      light: ['gemini-flash-lite-latest', 'gemini-2.5-flash-lite', 'gemini-flash-latest', 'gemini-2.5-flash']
+      // Lavori leggeri a blocchi: mai sul modello forte, per non consumarne la quota giornaliera
+      light: ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'],
+      // Trascrizione dell'audio: una sola richiesta, quindi può scendere sui modelli forti se serve
+      audio: ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-2.5-flash']
     };
     let _geminiModelsCache = null;   // Set dei modelli disponibili per la chiave
     let _geminiModelsFp = '';        // chiave a cui si riferisce l'elenco
@@ -1948,7 +2003,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     //   send(model, opts) → Promise<Response>      extract(json, model) → risultato (lancia se vuoto)
     async function geminiRun(tier, send, extract, opts) {
       const models = await geminiCandidates(tier);
-      const probe = !!(opts && opts.probe);
+      const probe = opts && opts.probe;
       let lastErr = null, failed = null, reason = '';
 
       for (let pass = 1; pass <= GEM_MAX_PASSES; pass++) {
@@ -1957,7 +2012,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           if (failed && failed !== model) gemSwitchNotice(failed, model, reason);
           failed = null;
           // Prova rapida (solo lavori impegnativi e se ci sono alternative): evita attese di minuti
-          if (probe && model !== models[models.length - 1]) {
+          if (probe && (probe === true || probe(model)) && model !== models[models.length - 1]) {
             const why = await gemProbe(model);
             if (why) { failed = model; reason = why; lastErr = new Error(model + ': ' + why); continue; }
           }
@@ -1969,7 +2024,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
             let res;
             try { res = await send(model, opts); }
             catch (e) {
-              if (isAbort(e)) throw e;
+              if (isAbort(e) || e.fatal) throw e;
               lastErr = new Error(model + ': connessione non riuscita (' + e.message + ')');
               apiLog({ model, outcome: 'errore', msg: lastErr.message, ms: Date.now() - t0 });
               failed = model; reason = 'connessione non riuscita'; onlyOverload = false;
@@ -1990,7 +2045,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
               } catch (e) {
                 lastErr = new Error(model + ': ' + e.message);
                 apiLog({ model, ver: j.modelVersion || '', outcome: 'errore', http: res.status, msg: e.message, ms });
-                failed = model; reason = 'risposta vuota'; onlyOverload = false;
+                failed = model; reason = e.message; onlyOverload = false;
                 break;
               }
             }
@@ -2055,15 +2110,21 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       throw new Error('Gemini è sovraccarico al momento. Riprova tra qualche minuto oppure passa su Anthropic Claude dal menu in alto. ' + m);
     }
 
+    // Temperatura: i modelli Gemini 3 (e gli alias "latest") vanno usati a 1.0, come consiglia Google;
+    // nelle prove sulla stessa lezione a 1.0 hanno inventato meno nomi che a 0.4
+    function gemTemp(model) { return /gemini-(3|flash-latest|flash-lite-latest|pro-latest)/i.test(model) ? 1.0 : 0.4; }
+
     async function callGemini(userMsg, sysOverride, opts) {
       const sys = sysOverride || getSys();
       const tier = (opts && opts.tier) || 'heavy';
+      const json = !(opts && opts.json === false);
       return geminiRun(tier, (model, o) => {
         const body = {
           systemInstruction: { parts: [{ text: sys }] },
           contents: [{ role: 'user', parts: [{ text: userMsg || '' }] }],
-          generationConfig: { temperature: 0.4, maxOutputTokens: 65536, responseMimeType: 'application/json' }
+          generationConfig: { temperature: gemTemp(model), maxOutputTokens: 65536 }
         };
+        if (json) body.generationConfig.responseMimeType = 'application/json';
         // Il modello leggero 2.5 non ragiona di default: un piccolo budget lo aiuta a seguire le istruzioni
         if (o.thinking && /2\.5-flash-lite/i.test(model)) body.generationConfig.thinkingConfig = { thinkingBudget: 2048 };
         return fetch(`/api/gemini/${model}:generateContent`, {
@@ -2121,10 +2182,11 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     }
 
     // opts.tier: 'heavy' (appunti, unione, correzione) o 'light' (riassunti dei segmenti); vale per Gemini
+    // opts.json === false: risposta in testo semplice (es. rifinitura della trascrizione)
     async function callAI(msg, sysOverride, opts) {
       if (provider === 'gemini') return callGemini(msg, sysOverride, opts);
       if (provider === 'anthropic') return callAnthropic(msg, sysOverride);
-      return callDeepSeek(msg, sysOverride);
+      return callDeepSeek(msg, sysOverride, 0, opts);
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -2133,7 +2195,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     const DS_RETRYABLE = new Set([429, 500, 502, 503, 504, 529]);
     const DS_MAX_RETRIES = 3;
 
-    async function callDeepSeek(userMsg, sysOverride, retryCount) {
+    async function callDeepSeek(userMsg, sysOverride, retryCount, opts) {
       retryCount = retryCount || 0;
       const sys = sysOverride || getSys();
       const body = {
@@ -2143,9 +2205,9 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           { role: 'user', content: userMsg || '' }
         ],
         temperature: 0.4,
-        max_tokens: 8192,
-        response_format: { type: 'json_object' }
+        max_tokens: 8192
       };
+      if (!(opts && opts.json === false)) body.response_format = { type: 'json_object' };
 
       throwIfAborted();
       Prog.model('deepseek-chat');
@@ -2168,7 +2230,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           const wait = Math.min(3000 * Math.pow(2, retryCount), 15000) + Math.random() * 800;
           const label = res.status === 529 ? 'DeepSeek sovraccarico' : 'Limite richieste raggiunto';
           await waitWithCountdown(wait, label);
-          return callDeepSeek(userMsg, sysOverride, retryCount + 1);
+          return callDeepSeek(userMsg, sysOverride, retryCount + 1, opts);
         }
         throw new Error(e + (res.status === 529 ? ' — DeepSeek è sovraccarico, riprova tra qualche minuto.' : ''));
       }
@@ -2294,10 +2356,17 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     //  TRASCRIZIONE AUDIO LUNGO (Gemini File API)
     // ══════════════════════════════════════════════════════════════
     
-    // La richiesta a Gemini può essere al massimo 20 MB e il Base64 aumenta il file di un terzo:
-    // fino a 14 MB l'audio passa dal server (/api/transcribe), oltre si carica con la File API.
-    const INLINE_AUDIO_MAX = 14 * 1024 * 1024;
-    const TRANSCRIBE_PROMPT = 'Trascrivi fedelmente questo audio. Restituisci SOLO il testo trascritto, niente commenti.';
+    // L'audio va al nostro server a pezzi piccoli (se la rete cade si riparte dall'ultimo arrivato) e
+    // da lì a Google; la trascrizione prosegue sul server e il sito chiede se è pronta.
+    const AUDIO_PIECE = 1024 * 1024;
+    const AUDIO_PIECE_TIMEOUT_MS = 120000;
+    const AUDIO_NET_GIVEUP_MS = 10 * 60 * 1000;   // rete assente: quanto si insiste prima di arrendersi
+    const AUDIO_KEEP_MS = 3 * 3600 * 1000;        // per quanto il file caricato si può riusare
+    const AUDIO_GOOGLE_MS = 48 * 3600 * 1000;     // dopo questo tempo Google lo cancella da sé
+    const AUDIO_JOB_MS = 2 * 3600 * 1000;         // per quanto il server tiene il risultato
+    const JOB_POLL_MS = 4000;
+    const INLINE_AUDIO_MAX = 14 * 1024 * 1024;    // invio diretto, solo come ripiego
+    const AUDIO_CACHE_KEY = 'lai_audio_files';
 
     function transcriptFromResponse(d) {
       const t = d && d.text !== undefined ? d.text
@@ -2306,81 +2375,234 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       return String(t).trim();
     }
 
-    // Trascrizione di un file audio con il modello leggero (con cambio automatico se serve)
+    function audioMime(file) {
+      const t = String(file.type || '').split(';')[0].trim();
+      if (/^(audio|video)\/[a-z0-9.+-]{1,40}$/i.test(t)) return t;
+      const ext = (String(file.name || '').toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1];
+      return { mp3: 'audio/mpeg', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg', webm: 'audio/webm' }[ext] || 'audio/mp4';
+    }
+
+    // ── File già caricati, riusabili per qualche ora (per chiave e per file) ──
+    //  { id: { fp, name, mime, up, t, job, jobModel, jobT } }  up = caricamento in corso sul server
+    function audioCache() {
+      try { const o = JSON.parse(safeGet(AUDIO_CACHE_KEY) || '{}'); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; }
+    }
+    function audioCacheSet(id, patch) {
+      const all = audioCache();
+      if (patch === null) delete all[id];
+      else all[id] = Object.assign({ fp: keyFp(apiKey), t: Date.now() }, all[id], patch);
+      safeSet(AUDIO_CACHE_KEY, JSON.stringify(all));
+    }
+    function audioId(file) {
+      return keyFp(apiKey) + '-' + keyFp([file.name, file.size, file.lastModified].join('|'));
+    }
+    function audioEntry(id) {
+      const e = audioCache()[id];
+      return e && Date.now() - e.t < AUDIO_KEEP_MS ? e : null;
+    }
+    // Cancella da Google i file scaduti (serve la stessa chiave con cui sono stati caricati)
+    async function audioSweep() {
+      const all = audioCache(), now = Date.now(), fp = keyFp(apiKey);
+      for (const [id, e] of Object.entries(all)) {
+        if (!e || !(now - e.t < AUDIO_GOOGLE_MS) || (!e.name && now - e.t > AUDIO_KEEP_MS)) { audioCacheSet(id, null); continue; }
+        if (!e.name || now - e.t < AUDIO_KEEP_MS || e.fp !== fp || _genAbort) continue;
+        try {
+          const r = await fetch('/api/audio/forget', { method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Api-Key': apiKey }, body: JSON.stringify({ name: e.name }) });
+          if (r.ok) audioCacheSet(id, null);
+        } catch (err) { /* si riprova al prossimo giro */ }
+      }
+    }
+    setInterval(audioSweep, 15 * 60 * 1000);
+    setTimeout(audioSweep, 20000);
+
+    function fatalError(msg, code) { const e = new Error(msg); e.fatal = true; e.code = code || ''; return e; }
+    function audioKeyError(j, status) {
+      const m = String(j.error?.message || '');
+      if (status === 401 || /API key not valid|API_KEY_INVALID|UNAUTHENTICATED/i.test(m)) return fatalError('Chiave Gemini non valida.');
+      return null;
+    }
+
+    // Richiesta al nostro server che non si arrende se la rete cade o il server si sta riavviando
+    async function audioFetch(url, init, timeoutMs) {
+      const t0 = Date.now();
+      for (let n = 0; ; n++) {
+        throwIfAborted();
+        const ctrl = new AbortController();
+        const outer = genSignal();
+        const onAbort = () => ctrl.abort();
+        if (outer) outer.addEventListener('abort', onAbort);
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs || 30000);
+        let res = null, why = '';
+        try {
+          res = await fetch(url, Object.assign({}, init, {
+            headers: Object.assign({ 'X-Api-Key': apiKey }, init && init.headers), signal: ctrl.signal
+          }));
+          const j = await res.json().catch(() => ({}));
+          // 502/504 senza corpo nostro: il server si sta riavviando
+          if (![502, 503, 504].includes(res.status)) return { status: res.status, ok: res.ok, j };
+          why = j.error?.message || 'server non raggiungibile';
+        } catch (e) {
+          if (outer && outer.aborted) throw e;
+          why = 'connessione assente o lenta';
+        } finally {
+          clearTimeout(timer);
+          if (outer) outer.removeEventListener('abort', onAbort);
+        }
+        if (Date.now() - t0 > AUDIO_NET_GIVEUP_MS) throw fatalError('connessione non riuscita (' + why + '). Riprova: si riparte da dove eri arrivato.');
+        await waitWithCountdown(Math.min(2000 * Math.pow(1.6, n), 15000), why);
+      }
+    }
+
+    // Attende un lavoro sul server. Restituisce {status, j}; null se il server non lo conosce più
+    async function waitJob(job) {
+      for (;;) {
+        const r = await audioFetch('/api/job/' + job, { method: 'GET' });
+        if (r.status === 404) return null;
+        if (!r.ok) return { status: r.status, j: r.j };
+        if (r.j.status === 'done') return { status: r.j.http, j: r.j.data || {} };
+        await new Promise(res => setTimeout(res, JOB_POLL_MS));
+        throwIfAborted();
+      }
+    }
+
+    // Carica il file (o riprende il caricamento) e restituisce il riferimento del file su Google
+    async function uploadAudioToGemini(file) {
+      const id = audioId(file);
+      const have = audioEntry(id);
+      if (have && have.name) return { name: have.name, mime: have.mime };
+      if (!have) audioCacheSet(id, null);
+      const t0 = Date.now();
+      let up = (have && have.up) || '', received = 0;
+      for (let restart = 0; restart < 4; restart++) {
+        if (up) {
+          const q = await audioFetch('/api/audio/' + up, { method: 'GET' });
+          if (q.ok) received = q.j.received; else up = '';
+        }
+        if (!up) {
+          const s = await audioFetch('/api/audio/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ size: file.size, mime: audioMime(file), name: file.name }) });
+          if (!s.ok) throw audioKeyError(s.j, s.status) || fatalError(s.j.error?.message || 'caricamento non avviato', 'UPLOAD');
+          up = s.j.id; received = 0;
+          audioCacheSet(id, { up, t: Date.now() });
+        }
+        let lost = false, stuck = 0;
+        while (received < file.size) {
+          Prog.note('Caricamento ' + Math.floor(received / file.size * 100) + '% di ' + (file.size / 1048576).toFixed(1) + ' MB');
+          const r = await audioFetch('/api/audio/' + up + '?offset=' + received, {
+            method: 'POST', headers: { 'Content-Type': 'application/octet-stream' },
+            body: file.slice(received, received + AUDIO_PIECE)
+          }, AUDIO_PIECE_TIMEOUT_MS);
+          if (r.status === 404) { lost = true; break; }
+          if (typeof r.j.received === 'number' && (r.ok || r.status === 409)) {
+            stuck = r.j.received > received ? 0 : stuck + 1;
+            if (stuck > 5) throw fatalError('caricamento bloccato', 'UPLOAD');
+            received = r.j.received;
+            continue;
+          }
+          throw fatalError(r.j.error?.message || 'caricamento non riuscito (' + r.status + ')', 'UPLOAD');
+        }
+        if (lost) { up = ''; continue; }   // server riavviato: si ricomincia
+
+        Prog.note('Invio del file a Gemini...');
+        let out = null;
+        for (let n = 0; n < 3; n++) {
+          const f = await audioFetch('/api/audio/' + up + '/finish', { method: 'POST' });
+          if (!f.ok) break;
+          out = await waitJob(f.j.job);
+          if (!out || out.status < 500) break;
+          if (n < 2) await waitWithCountdown(5000, 'Invio a Gemini non riuscito');
+        }
+        if (!out) { up = ''; continue; }
+        if (out.status !== 200) {
+          const msg = out.j.error?.message || 'HTTP ' + out.status;
+          apiLog({ model: 'File API', outcome: 'errore', http: out.status, msg: msg.slice(0, 300), ms: Date.now() - t0 });
+          throw audioKeyError(out.j, out.status) || fatalError('invio a Gemini non riuscito: ' + msg.slice(0, 200), 'UPLOAD');
+        }
+        const ref = out.j.file;
+        audioCacheSet(id, { name: ref.name, mime: ref.mime, up: '', t: Date.now() });
+        apiLog({ model: 'File API', outcome: 'ok', http: 200, ms: Date.now() - t0, msg: 'caricato ' + (file.size / 1048576).toFixed(1) + ' MB' });
+        Prog.note('');
+        return ref;
+      }
+      throw fatalError('caricamento interrotto più volte: riprova tra qualche minuto', 'UPLOAD');
+    }
+
+    // Trascrizione di un file audio: modello leggero, poi gli altri se serve (stesso file già caricato)
     async function transcribeAudioFile(file) {
-      if (file.size <= INLINE_AUDIO_MAX) {
-        return geminiRun('light', model => {
+      const id = audioId(file);
+      let partial = '';
+      const extract = j => {
+        const t = transcriptFromResponse(j);
+        const fin = j.candidates?.[0]?.finishReason;
+        if (fin && fin !== 'STOP') {
+          if (t.length > partial.length) partial = t;
+          throw new Error('trascrizione interrotta (' + fin + ')');
+        }
+        return t;
+      };
+      const asResponse = (status, j) => ({ ok: status >= 200 && status < 300, status, json: async () => j });
+
+      for (let round = 0; ; round++) {
+        let ref;
+        try { ref = await uploadAudioToGemini(file); }
+        catch (e) {
+          // Ripiego per i file piccoli se il caricamento non è possibile
+          if (e.code === 'UPLOAD' && file.size <= INLINE_AUDIO_MAX) return transcribeInline(file, extract, () => partial);
+          throw e;
+        }
+        const send = async model => {
+          let lost = 0;
+          for (;;) {
+            // Una trascrizione già avviata con questo modello (pagina ricaricata, rete caduta) si riprende
+            const e = audioEntry(id) || {};
+            let job = e.job && e.jobModel === model && Date.now() - e.jobT < AUDIO_JOB_MS ? e.job : '';
+            if (!job) {
+              const s = await audioFetch('/api/transcribe/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ model, name: ref.name, mime: ref.mime }) });
+              if (!s.ok) return asResponse(s.status, s.j);
+              job = s.j.job;
+              audioCacheSet(id, { job, jobModel: model, jobT: Date.now() });
+            }
+            Prog.note('Trascrizione in corso sul server');
+            const out = await waitJob(job);
+            Prog.note('');
+            if (!out && lost++ < 2) { audioCacheSet(id, { job: '' }); continue; }   // server riavviato
+            if (!out) return asResponse(503, { error: { message: 'trascrizione persa dal server' } });
+            const st = out.j.error?.status;
+            if (out.status !== 200 || out.j.candidates?.[0]?.finishReason !== 'STOP') audioCacheSet(id, { job: '' });
+            if (st === 'FILE_GONE' || st === 'FILE_BAD') throw fatalError(out.j.error.message, st);
+            return asResponse(out.status, out.j);
+          }
+        };
+        try { return await geminiRun('audio', send, extract, { probe: m => !/lite/.test(m) }); }
+        catch (e) {
+          if (e.code === 'FILE_GONE' || e.code === 'FILE_BAD') {
+            audioCacheSet(id, null);
+            if (e.code === 'FILE_GONE' && round < 1) continue;   // sparito da Google: si ricarica una volta
+          }
+          if (!isAbort(e) && partial) return audioPartial(partial);
+          throw e;
+        }
+      }
+    }
+    function audioPartial(text) {
+      toast('⚠ La trascrizione dell\'audio potrebbe essere incompleta: controlla la fine del testo.', 'err');
+      return text;
+    }
+    async function transcribeInline(file, extract, getPartial) {
+      try {
+        return await geminiRun('audio', model => {
           const fd = new FormData();
           fd.append('audio', file, file.name);
           fd.append('key', apiKey);
           fd.append('model', model);
           return fetch('/api/transcribe', { method: 'POST', body: fd, signal: genSignal() });
-        }, transcriptFromResponse);
+        }, extract, { probe: m => !/lite/.test(m) });
+      } catch (e) {
+        if (!isAbort(e) && getPartial()) return audioPartial(getPartial());
+        throw e;
       }
-      Prog.note('Caricamento del file su Gemini (può richiedere qualche minuto)...');
-      const fileUri = await uploadAudioToGemini(file);
-      Prog.note('');
-      const mimeType = file.type || 'audio/mp4';
-      return geminiRun('light', model => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: TRANSCRIBE_PROMPT }, { fileData: { mimeType, fileUri } }] }],
-          generationConfig: { temperature: 0.2 }
-        }),
-        signal: genSignal()
-      }), transcriptFromResponse);
-    }
-
-    async function uploadAudioToGemini(file) {
-      throwIfAborted();
-      const initRes = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
-        method: 'POST',
-        headers: {
-          'x-goog-api-key': apiKey,
-          'X-Goog-Upload-Protocol': 'resumable',
-          'X-Goog-Upload-Command': 'start',
-          'X-Goog-Upload-Header-Content-Length': String(file.size),
-          'X-Goog-Upload-Header-Content-Type': file.type || 'audio/mp4',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ file: { display_name: file.name } }),
-        signal: genSignal()
-      });
-
-      if (!initRes.ok) {
-        const err = await initRes.text();
-        apiLog({ model: 'File API', outcome: 'errore', http: initRes.status, msg: err.slice(0, 300) });
-        if (/API key not valid|API_KEY_INVALID|UNAUTHENTICATED/i.test(err)) throw new Error('Chiave Gemini non valida: incolla la chiave nel campo in alto e premi Salva.');
-        throw new Error('Inizializzazione upload fallita: ' + err.slice(0, 200));
-      }
-
-      const uploadUrl = initRes.headers.get('X-Goog-Upload-URL');
-      if (!uploadUrl) throw new Error('URL di upload non ricevuto da Gemini');
-
-      const t0 = Date.now();
-      const uploadRes = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'X-Goog-Upload-Command': 'upload, finalize',
-          'X-Goog-Upload-Offset': '0',
-          'Content-Length': String(file.size),
-          'Content-Type': file.type || 'audio/mp4'
-        },
-        body: file,
-        signal: genSignal()
-      });
-
-      if (!uploadRes.ok) {
-        const err = await uploadRes.text();
-        apiLog({ model: 'File API', outcome: 'errore', http: uploadRes.status, msg: err.slice(0, 300), ms: Date.now() - t0 });
-        throw new Error('Upload file fallito: ' + err.slice(0, 200));
-      }
-
-      const uploadData = await uploadRes.json();
-      apiLog({ model: 'File API', outcome: 'ok', http: uploadRes.status, ms: Date.now() - t0,
-        msg: 'caricato ' + (file.size / 1048576).toFixed(1) + ' MB' });
-      return uploadData.file.uri;
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -2470,6 +2692,8 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
 
     const TOO_SHORT_TAG = 'troppo brevi rispetto alla lezione';
     const MISSING_REFS_TAG = 'citati a lezione mancano negli appunti';
+    const MISSING_POINTS_TAG = 'punti della lezione mancano negli appunti';
+    const INVENTED_TAG = 'non compaiono nella lezione';
 
     // ── Contesto per i controlli di contenuto (solo lezioni elaborate in una volta) ──
     // minLen: lunghezza minima attesa, calcolata dal materiale. Conta le parole di contenuto DISTINTE
@@ -2490,14 +2714,60 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       const present = text instanceof Set ? text : new Set(noteTokens(text));
       return words.filter(w => present.has(w)).length / words.length >= 0.6;
     }
-    function buildQualityCtx(parsed, srcText) {
-      if (!srcText) return null;
-      const srcSet = new Set(noteTokens(srcText));
-      const refs = ((parsed.lecture_outline && Array.isArray(parsed.lecture_outline.riferimenti)) ? parsed.lecture_outline.riferimenti : [])
+    // opts.points: elenco dei punti (generazione in passaggi) · opts.extraSources: altri testi ammessi
+    // (appunti a mano, PDF, correzioni accettate) · opts.refined: testo da dare alla correzione
+    function buildQualityCtx(parsed, srcText, opts) {
+      opts = opts || {};
+      const sources = [srcText, ...(opts.extraSources || [])].filter(Boolean).join('\n');
+      if (!sources.trim()) return null;
+      const srcSet = new Set(noteTokens(srcText || ''));
+      const refs = opts.points ? [] : ((parsed.lecture_outline && Array.isArray(parsed.lecture_outline.riferimenti)) ? parsed.lecture_outline.riferimenti : [])
         .map(r => String(r || '').trim()).filter(Boolean)
         .filter(r => refCovered(r, srcSet))   // solo ciò che è davvero nella lezione (niente nomi inventati)
         .slice(0, 60);
-      return { srcLen: srcText.length, minLen: expectedMinNotesLen(srcText), refs };
+      return {
+        srcLen: (srcText || '').length, minLen: srcText ? expectedMinNotesLen(srcText) : 0, refs,
+        points: opts.points || [], sourceSet: new Set(noteTokens(sources)), sourceText: opts.refined || srcText || ''
+      };
+    }
+
+    // Punti dell'elenco assenti dagli appunti: presente se almeno il 40% delle sue parole significative c'è
+    // (calibrato sulla lezione di prova: 7 punti davvero assenti su 118 negli appunti completi, 83 in quelli corti)
+    const POINT_MIN_COVER = 0.4;
+    function missingPoints(md, ctx) {
+      if (!ctx || !ctx.points || !ctx.points.length) return [];
+      const present = new Set(noteTokens(md));
+      return ctx.points.filter(p => {
+        const w = noteTokens(p).filter(x => x.length >= 4 && !NOTE_STOPWORDS.has(x));
+        return w.length && w.filter(x => present.has(x)).length / w.length < POINT_MIN_COVER;
+      });
+    }
+
+    // Nomi (persone, prodotti, aziende, versioni) presenti negli appunti ma in nessuna fonte:
+    // nelle prove il modello riempiva i punti incomprensibili con nomi che conosce (es. "Claude 3.5 Sonnet", "GPT-4o")
+    function inventedNames(md, ctx) {
+      if (!ctx || !ctx.sourceSet || !ctx.sourceSet.size) return [];
+      const t = stripCode(String(md || '')).replace(/https?:\/\/\S+/g, ' ');
+      const found = new Map();
+      // Parole con il punto solo all'interno (es. "3.5", "design.md"): un punto seguito da spazio chiude il nome
+      const W = '[\\p{L}\\p{N}+\\-]*(?:\\.[\\p{L}\\p{N}+\\-]+)*';
+      const re = new RegExp('[A-Z]' + W + '(?:[ \\t]+(?:[A-Z]' + W + '|\\d' + W + '))*|\\b\\p{L}+[\\-.]?\\d' + W, 'gu');
+      for (const m of t.matchAll(re)) {
+        const name = m[0].replace(/[.\-]+$/, '');
+        const before = t.slice(Math.max(0, m.index - 12), m.index);
+        // Inizio di frase o di riga; "es.", "ecc.", "cfr." non chiudono la frase
+        const atStart = m.index === 0 || (/(^|[.!?:;>*#(«"'`|\-•]\s*|\d\.\s)$/.test(before) && !/\b(es|ecc|cfr|pag|p|dott|prof)\.\s*$/i.test(before))
+          || /\n\s*$/.test(before);
+        const words = name.split(/\s+/);
+        const hasDigit = /\d/.test(name) && /\p{L}/u.test(name);
+        const multi = words.length >= 2;
+        const acronym = /^[A-Z]{2,5}$/.test(name);   // sigle generiche (HTML, CSS, API, UI...): non si controllano
+        if (acronym) continue;
+        if (!hasDigit && !multi && atStart) continue;  // parola qualunque a inizio frase
+        const missing = noteTokens(name).filter(w => (w.length >= 3 || /\d/.test(w)) && !NOTE_STOPWORDS.has(w) && !ctx.sourceSet.has(w));
+        if (missing.length) found.set(name.toLowerCase(), name);
+      }
+      return [...found.values()].slice(0, 15);
     }
     function missingRefs(md, ctx) {
       if (!ctx || !ctx.refs || !ctx.refs.length) return [];
@@ -2515,6 +2785,17 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       if (ctx && ctx.minLen && raw.length < ctx.minLen) {
         issues.push(`gli appunti sono ${TOO_SHORT_TAG} (${raw.length.toLocaleString('it-IT')} caratteri; per questo materiale ne servono almeno ${ctx.minLen.toLocaleString('it-IT')}): `
           + 'aggiungi nelle sezioni giuste, o in sezioni nuove, i passaggi, gli esempi, gli strumenti e i consigli della trascrizione che mancano. Non togliere nulla di ciò che c\'è');
+      }
+      const missP = missingPoints(raw, ctx);
+      if (missP.length) {
+        issues.push(`questi ${missP.length} ${MISSING_POINTS_TAG}: ${missP.slice(0, 25).map(p => '«' + p + '»').join(' ')}. `
+          + 'Aggiungili nella sezione pertinente, con le parole della lezione');
+      }
+      const inv = inventedNames(raw, ctx);
+      if (inv.length) {
+        issues.push(`questi nomi ${INVENTED_TAG}: «${inv.join('», «')}». Confrontali con il testo della lezione qui sotto: `
+          + 'se corrispondono a una parola detta dal professore (anche storpiata) o sono parole comuni, lasciali; '
+          + 'altrimenti toglili, oppure scrivi la parola sentita seguita da [?]. Non sostituirli con altri nomi');
       }
       const miss = missingRefs(raw, ctx);
       if (miss.length) {
@@ -2610,8 +2891,9 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     // una parte viene riconosciuta come miglioramento
     async function notesProblemScore(md, title, ctx) {
       const issues = await allNotesIssues(md, title, ctx);
-      const miss = missingRefs(md, ctx).length;
-      return issues.length + (miss ? miss - 1 : 0);
+      const extra = [missingRefs(md, ctx).length, missingPoints(md, ctx).length, inventedNames(md, ctx).length]
+        .reduce((a, n) => a + (n ? n - 1 : 0), 0);   // ogni elemento mancante o inventato conta uno
+      return issues.length + extra;
     }
 
     // Correzione mirata: il modello riceve solo gli appunti e restituisce solo notes_md
@@ -2623,7 +2905,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
     }
 
     function qualityRetryMsg(notesMd, issues, transcript) {
-      const needsSource = !!transcript && issues.some(x => x.includes(TOO_SHORT_TAG) || x.includes(MISSING_REFS_TAG));
+      const needsSource = !!transcript && issues.some(x => x.includes(TOO_SHORT_TAG) || x.includes(MISSING_REFS_TAG) || x.includes(INVENTED_TAG));
       return 'Problemi da correggere:\n- ' + issues.join('\n- ')
         + '\n\nCambia solo ciò che i problemi indicano. Tutto il resto deve restare identico.'
         + '\n\nAPPUNTI:\n' + notesMd
@@ -2637,6 +2919,218 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       if (count(newMd, /^##\s/gm) < count(oldMd, /^##\s/gm)) return false;          // ha tolto sezioni
       if (count(newMd, /```mermaid/g) < count(oldMd, /```mermaid/g)) return false;  // ha tolto schemi
       return (await notesProblemScore(newMd, title, ctx)) < (await notesProblemScore(oldMd, title, ctx));   // deve migliorare
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    //  GENERAZIONE IN PIÙ PASSAGGI (trascrizioni senza PDF)
+    //  Nelle prove sulla stessa lezione una sola richiesta scriveva ~3.400 caratteri e perdeva metà
+    //  dei contenuti; elencare i punti, invece, non ne perde quasi nessuno. Quindi:
+    //  1) modello leggero, a blocchi: trascrizione rifinita + elenco dei punti + correzioni proposte
+    //  2) modello forte, UNA richiesta: solo il testo degli appunti, con tutti i punti
+    //  3) modello leggero: titolo, riassunto, flashcard, scaletta
+    //  Le correzioni dei termini le decide il codice: passano solo se la parola corretta "suona"
+    //  come quella sentita (es. corsiana → gaussiana sì, eco 5.2 → Claude 3.5 no).
+    //  Il modello forte (sul piano gratuito ~20 richieste al giorno) fa 1-2 richieste a lezione.
+    // ══════════════════════════════════════════════════════════════
+    const PIPE_BLOCK_MIN = 9000;   // caratteri per blocco
+    const PIPE_MAX_BLOCKS = 8;     // oltre, i blocchi diventano più grandi
+    const CORR_MIN_SIM = 0.6;      // somiglianza minima tra parola sentita e correzione
+
+    function splitTranscriptBlocks(text) {
+      const size = Math.max(PIPE_BLOCK_MIN, Math.ceil(text.length / PIPE_MAX_BLOCKS));
+      const out = [];
+      let i = 0;
+      while (i < text.length) {
+        let j = Math.min(text.length, i + size);
+        if (j < text.length) {   // taglio a fine frase
+          const k = Math.max(text.lastIndexOf('. ', j), text.lastIndexOf('? ', j), text.lastIndexOf('! ', j));
+          if (k > i + size * 0.6) j = k + 1;
+        }
+        out.push(text.slice(i, j).trim());
+        i = j;
+      }
+      return out.filter(Boolean);
+    }
+
+    const REFINE_SYS = `Lavori su un blocco della trascrizione automatica (riconoscimento vocale) di una lezione universitaria in italiano.
+La trascrizione contiene errori: parole storpiate, termini inglesi o tecnici sbagliati, frasi spezzate.
+
+Rispondi con TRE sezioni, esattamente con queste intestazioni:
+
+=== TESTO ===
+Il blocco riscritto in italiano corretto e leggibile, con il parlato del professore:
+- togli intercalari, ripetizioni, frasi spezzate e false partenze;
+- NON riassumere e NON togliere informazioni: esempi, nomi, numeri, strumenti, siti, consigli, avvertenze e aneddoti restano tutti;
+- NON aggiungere nulla; mantieni l'ordine.
+
+=== PUNTI ===
+Tutti i punti del blocco, uno per riga che inizia con "- ": ogni concetto, passaggio, esempio, aneddoto, strumento, sito, persona, numero, consiglio e avvertenza, anche se detto di sfuggita. Frasi complete e autosufficienti, con le parole della lezione. Escludi solo le comunicazioni organizzative (pause, orari, avvisi).
+
+=== CORREZIONI ===
+Una riga per ogni parola che secondo te è storpiata: "- sentito → corretto". Proponi la correzione solo se il termine giusto è evidente dal contesto.
+
+REGOLE SUI TERMINI (valgono per TESTO e PUNTI):
+- Le parole che sembrano storpiate restano scritte TALI E QUALI a come sono nella trascrizione, seguite da [?], anche se hai proposto una correzione: le correzioni le applica un altro passaggio.
+- Non trasformare MAI parole incerte in nomi di modelli di AI, prodotti, aziende, framework o persone che non compaiono chiaramente nel testo.`;
+
+    function parseRefineOutput(out) {
+      const sec = name => {
+        const m = String(out || '').match(new RegExp('===\\s*' + name + '\\s*===\\s*([\\s\\S]*?)(?====\\s*[A-ZÀ-Ü]+\\s*===|$)'));
+        return m ? m[1].trim() : '';
+      };
+      const lines = s => s.split('\n').map(l => l.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean);
+      const testo = sec('TESTO');
+      return {
+        testo: testo || String(out || '').trim(),   // se mancano le intestazioni si tiene tutto il testo
+        punti: lines(sec('PUNTI')),
+        correzioni: lines(sec('CORREZIONI')).map(l => l.split(/\s*(?:→|->)\s*/)).filter(p => p.length === 2)
+          .map(([s, c]) => ({ sentito: s.replace(/\[\?\]/g, '').replace(/^["«]|["»]$/g, '').trim(), corretto: c.replace(/^["«]|["»]$/g, '').trim() }))
+          .filter(x => x.sentito && x.corretto)
+      };
+    }
+
+    // Somiglianza "fonetica" semplice tra la parola sentita e la correzione proposta (0..1)
+    function corrPhon(s) {
+      return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\[\?\]/g, '')
+        .replace(/[^a-z0-9]/g, '').replace(/ph/g, 'f').replace(/[kq]/g, 'c').replace(/w/g, 'v').replace(/y/g, 'i').replace(/(.)\1+/g, '$1');
+    }
+    function levenshtein(a, b) {
+      let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+      for (let i = 1; i <= a.length; i++) {
+        const cur = [i];
+        for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+      return prev[b.length];
+    }
+    function corrSimilarity(a, b) {
+      const x = corrPhon(a), y = corrPhon(b);
+      if (!x || !y) return 0;
+      return 1 - levenshtein(x, y) / Math.max(x.length, y.length);
+    }
+    const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Sostituisce un'espressione intera (non dentro un'altra parola), con o senza [?] dopo
+    function replaceTerm(text, from, to, withMark) {
+      const re = new RegExp('(^|[^\\p{L}\\p{N}])' + escRe(from) + (withMark ? '\\s*\\[\\?\\]' : '(?:\\s*\\[\\?\\])?') + '(?![\\p{L}\\p{N}])', 'giu');
+      return text.replace(re, (m, pre) => pre + to);
+    }
+
+    // Applica solo le correzioni plausibili; le altre restano con [?]
+    function applyRefineCorrections(blocks, originalText) {
+      const accepted = [], rejected = [];
+      const seen = new Set();
+      const origSet = new Set(noteTokens(originalText));
+      for (const b of blocks) for (const c of b.correzioni) {
+        const key = (c.sentito + '→' + c.corretto).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const ok = !/\[\?\]/.test(c.corretto) && c.sentito.split(/\s+/).length <= 4 && c.corretto.split(/\s+/).length <= 4
+          && corrPhon(c.sentito) !== corrPhon(c.corretto) && corrSimilarity(c.sentito, c.corretto) >= CORR_MIN_SIM;
+        (ok ? accepted : rejected).push(c);
+      }
+      for (const b of blocks) {
+        for (const c of accepted) {
+          b.testo = replaceTerm(b.testo, c.sentito, c.corretto, false);
+          b.punti = b.punti.map(p => replaceTerm(p, c.sentito, c.corretto, false));
+        }
+        for (const c of rejected) {
+          // Se il modello ha già scritto la correzione scartata (e non è nella trascrizione), torna la parola sentita con [?]
+          const fresh = noteTokens(c.corretto).some(w => w.length >= 3 && !origSet.has(w));
+          if (!fresh) continue;
+          b.testo = replaceTerm(b.testo, c.corretto, c.sentito + ' [?]', false);
+          b.punti = b.punti.map(p => replaceTerm(p, c.corretto, c.sentito + ' [?]', false));
+        }
+      }
+      // Dubbi: le parole sentite scartate e quelle segnate con [?] nel testo
+      const doubts = new Set(rejected.map(c => c.sentito));
+      for (const b of blocks) for (const m of b.testo.matchAll(/([\p{L}\p{N}][\p{L}\p{N}'’.\-]*)\s*\[\?\]/gu)) doubts.add(m[1]);
+      return { accepted, rejected, doubts: [...doubts].slice(0, 40) };
+    }
+
+    async function pipelineRefine(text) {
+      const raw = splitTranscriptBlocks(text);
+      const blocks = [];
+      for (let i = 0; i < raw.length; i++) {
+        Prog.label('rifinitura', `Rifinitura della trascrizione (${i + 1}/${raw.length})`);
+        setOv(`Rifinitura della trascrizione: blocco ${i + 1} di ${raw.length}...`);
+        const out = await callAI(`Blocco ${i + 1} di ${raw.length}:\n\n${raw[i]}`, REFINE_SYS, { tier: 'light', json: false });
+        blocks.push(parseRefineOutput(out));
+        if (i < raw.length - 1) await sleepAbortable(500);
+      }
+      return blocks;
+    }
+
+    const PIPE_NOTES_EXTRA = `
+
+────────────────────────────────
+CONTESTO DI QUESTA RICHIESTA: scrivi SOLO gli appunti. Rispondi con JSON {"notes_md": "..."} e nient'altro: titolo, scaletta, riassunto, flashcard e diagrams li prepara un altro passaggio (ignora le istruzioni su quei campi).
+Ricevi la lezione divisa in parti: per ognuna il testo rifinito e l'ELENCO DEI PUNTI. Ogni punto dell'elenco deve comparire negli appunti: puoi raggrupparli, riformularli e impaginarli, ma non saltarne nessuno.
+Le parole con [?] restano tali e quali con [?]. Non aggiungere nomi, prodotti, esempi o spiegazioni che non sono nel testo.`;
+
+    function pipelineNotesMsg(blocks, notesItems, minLen) {
+      return `Lezione divisa in ${blocks.length} parti.`
+        + (minLen ? `\nLUNGHEZZA: notes_md di almeno ${minLen.toLocaleString('it-IT')} caratteri, senza riempitivi: lo spazio serve a includere tutti i punti.` : '')
+        + '\n\n' + (notesItems && notesItems.length ? notesBlock(notesItems) : '')
+        + blocks.map((b, i) => `### PARTE ${i + 1}\nTESTO RIFINITO:\n${b.testo}\n\nPUNTI DA INCLUDERE:\n${b.punti.map(p => '- ' + p).join('\n')}`).join('\n\n');
+    }
+
+    function pipelineMetaSys() {
+      return `Sei un assistente accademico universitario. Ricevi gli appunti completi di una lezione, in Markdown.
+Prepara i dati di contorno, ricavandoli SOLO dagli appunti (nessuna informazione nuova). Rispondi ESCLUSIVAMENTE con JSON valido:
+{
+  "title": "Titolo che dice di cosa parla la lezione",
+  "subject": "Materia (disciplina accademica riconoscibile)",
+  "key_topics": ["t1","t2","t3"],
+  "lecture_outline": {"tesi": "l'idea centrale in 1-2 frasi", "sequenza": ["argomenti in ordine"], "elenchi_numerati": ["ogni elenco di N elementi"]},
+  "diagrams": ${skillSchemiOn ? '[] (gli schemi sono già negli appunti)' : `[da 1 a 3 diagrammi, solo per processi o gerarchie presenti, in questo formato:
+    {"type":"flowchart","title":"Titolo","nodes":[{"id":"A","label":"Passo A","shape":"rect"},{"id":"B","label":"Condizione?","shape":"diamond"}],"edges":[{"from":"A","to":"B","label":""}]},
+    {"type":"mindmap","title":"Mappa","root":"Argomento","children":[{"label":"Concetto A","children":[{"label":"Dettaglio 1"}]}]}]`},
+  "summary": {"overview": "3-4 frasi", "key_points": ["p1","p2","p3","p4","p5"], "definitions": [{"term":"termine","def":"definizione"}], "difficulty": "Base|Intermedio|Avanzato", "missing_from_lecture": ""},
+  "flashcards": [{"question":"q","answer":"a"}]
+}
+Almeno 7 flashcard. Le parole con [?] negli appunti non vanno usate come risposte certe. Tutto in italiano.
+
+Disciplina:
+${getPanel()}`;
+    }
+
+    // Esegue i tre passaggi; restituisce gli appunti e il contesto per i controlli
+    async function generatePipeline(rawTr, notesItems) {
+      const srcText = normMath(compressTranscript(rawTr));
+      // 1) rifinitura + punti (leggero)
+      Prog.begin('rifinitura');
+      const blocks = await pipelineRefine(srcText);
+      const corr = applyRefineCorrections(blocks, srcText);
+      const points = blocks.flatMap(b => b.punti);
+      Prog.done('rifinitura', `${blocks.length} blocchi · ${points.length} punti · ${corr.accepted.length} correzioni`);
+      // 2) appunti (forte, una richiesta)
+      Prog.begin('appunti');
+      setOv('Il modello sta scrivendo gli appunti: con una lezione lunga può servire qualche minuto.');
+      const minLen = expectedMinNotesLen(srcText);
+      const notesOut = parseJSON(await callAI(pipelineNotesMsg(blocks, notesItems, minLen), getSys(PIPE_NOTES_EXTRA, true), { tier: 'heavy' }));
+      const notes_md = String(notesOut.notes_md || '');
+      if (!notes_md.trim()) throw new Error('appunti vuoti');
+      const genModel = _lastModel;
+      Prog.done('appunti');
+      // 3) titolo, riassunto, flashcard (leggero); se non riesce, gli appunti restano comunque
+      Prog.begin('riepilogo');
+      setOv('Preparo titolo, riassunto e flashcard...');
+      let meta = {};
+      try { meta = parseJSON(await callAI('APPUNTI:\n\n' + notes_md, pipelineMetaSys(), { tier: 'light' })) || {}; Prog.done('riepilogo'); }
+      catch (e) { if (isAbort(e)) throw e; console.warn('[riepilogo]', e.message); Prog.fail('riepilogo', 'non riuscito: restano gli appunti'); }
+      _lastModel = genModel;
+      const outline = Object.assign({}, meta.lecture_outline || {}, {
+        termini_corretti: corr.accepted.map(c => ({ sentito: c.sentito, corretto: c.corretto })),
+        dubbi: corr.doubts
+      });
+      const parsed = Object.assign({
+        title: (notes_md.match(/^##\s+(.+)$/m) || [, 'Appunti della lezione'])[1], subject: '', key_topics: [],
+        diagrams: [], summary: {}, flashcards: []
+      }, meta, { notes_md, lecture_outline: outline, pdf_alignment: '' });
+      return {
+        parsed,
+        ctx: { points, refined: blocks.map(b => b.testo).join('\n\n'), corrected: corr.accepted.map(c => c.corretto).join(' ') }
+      };
     }
 
     async function generate() {
@@ -2695,25 +3189,33 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
         const textTr = pastedTr.trim();
         const rawTr = [liveTr, textTr].filter(Boolean).join('\n\n');
         const hasTr = rawTr.length > 15, hasPdf = uploadedFiles.length > 0;
-        const wordCount = rawTr.split(/\s+/).filter(Boolean).length;
         // Una riga della casella di testo = un punto che non deve andare perso
         const notesItems = textTr ? userNoteItems(textTr) : [];
-        // Oltre 120.000 caratteri (2-3 ore di lezione) si lavora a blocchi, senza tagli silenziosi
-        const isLong = hasTr && normMath(compressTranscript(rawTr)).length > LONG_TRANSCRIPT_CHARS;
         if (!hasTr && !hasPdf && !notesItems.length) { toast('Nessun contenuto da elaborare.', 'err'); return; }
 
         await skillsReady;
-        Prog.append(isLong
-          ? [['segmenti', 'Riassunto dei segmenti'], ['unione', 'Unione degli appunti']]
+        // Trascrizione senza PDF: generazione in passaggi; con un PDF (o senza trascrizione): richiesta diretta
+        const usePipeline = hasTr && !hasPdf;
+        Prog.append(usePipeline
+          ? [['rifinitura', 'Rifinitura della trascrizione'], ['appunti', 'Scrittura degli appunti'], ['riepilogo', 'Titolo, riassunto e flashcard']]
           : [['appunti', 'Scrittura degli appunti']]);
         Prog.append([['controllo', 'Controllo qualità'], ['correzione', 'Correzione'], ['salvataggio', 'Salvataggio']]);
 
-        // 3) Appunti (modello migliore)
-        let parsed;
-        if (isLong) {
-          toast(`Elaborazione a blocchi (${wordCount.toLocaleString()} parole)...`, 'ok');
-          parsed = await generateChunked(rawTr, hasPdf, notesItems);
-        } else {
+        // 3) Appunti
+        let parsed, pipeCtx = null;
+        if (usePipeline) {
+          try {
+            const r = await generatePipeline(rawTr, notesItems);
+            parsed = r.parsed; pipeCtx = r.ctx;
+          } catch (e) {
+            if (isAbort(e) || /Chiave Gemini non valida/.test(e.message)) throw e;
+            console.warn('[passaggi] non riuscita, uso la richiesta diretta:', e.message);
+            toast('⚠ Generazione in più passaggi non riuscita (' + e.message.slice(0, 80) + '): uso la generazione diretta.', 'err');
+            for (const id of ['rifinitura', 'riepilogo']) { const st = Prog.get(id); if (st && st.state !== 'done') Prog.skip(id, 'saltato'); }
+            parsed = null;
+          }
+        }
+        if (!parsed) {
           const docChars = uploadedFiles.reduce((a, f) => a + (f.txt ? f.txt.length : 0), 0);
           if (docChars > 36000) toast('Materiale molto lungo: una parte dei documenti non verrà letta.', 'err');
           Prog.begin('appunti');
@@ -2721,15 +3223,21 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           parsed = parseJSON(await callAI(buildDirectMsg(rawTr, hasTr, hasPdf, notesItems), null, { tier: 'heavy' }));
           Prog.done('appunti');
         }
+        // Senza PDF le righe "📄 p.X:" non hanno senso (il modello le usava anche per gli appunti a mano)
+        if (!hasPdf && typeof parsed.notes_md === 'string') parsed.notes_md = parsed.notes_md.replace(/^(\s*)📄\s*p\.?\s*\d+\s*:\s*/gm, '$1');
         parsed = ensureUserNotes(parsed, notesItems);
         const genModel = _lastModel;   // prima della correzione, che può usare un altro modello
 
         // 4) Controllo qualità e, se serve, una sola correzione mirata
         Prog.begin('controllo');
         setOv('Controllo di evidenze, titoli e schemi...');
-        // Controlli di contenuto solo per le lezioni elaborate in una volta (non a blocchi)
-        const srcText = hasTr && !isLong ? normMath(compressTranscript(rawTr)) : '';
-        const qctx = buildQualityCtx(parsed, srcText);
+        // Fonti ammesse per i nomi: trascrizione, appunti a mano, PDF e correzioni accettate
+        const srcText = hasTr ? normMath(compressTranscript(rawTr)) : '';
+        const qctx = buildQualityCtx(parsed, srcText, {
+          points: pipeCtx ? pipeCtx.points : null,
+          refined: pipeCtx ? pipeCtx.refined : '',
+          extraSources: [textTr, pipeCtx ? pipeCtx.corrected : '', ...uploadedFiles.map(f => f.txt || '')]
+        });
         const issues = await allNotesIssues(parsed.notes_md, parsed.title, qctx);
         Prog.done('controllo', issues.length ? issues.length + ' punti da sistemare' : 'tutto a posto');
         if (issues.length && String(parsed.notes_md || '').trim()) {
@@ -2737,7 +3245,7 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
           Prog.begin('correzione');
           setOv('Sistemo evidenze, titoli e schemi...');
           try {
-            const fixed = parseJSON(await callAI(qualityRetryMsg(parsed.notes_md, issues, srcText), getSysFix(), { tier: 'heavy' }));
+            const fixed = parseJSON(await callAI(qualityRetryMsg(parsed.notes_md, issues, qctx ? qctx.sourceText : srcText), getSysFix(), { tier: 'heavy' }));
             const newMd = String(fixed.notes_md || '');
             if (newMd && await acceptFix(parsed.notes_md, newMd, parsed.title, qctx)) {
               parsed.notes_md = newMd;                       // cambia solo notes_md
@@ -2818,34 +3326,6 @@ Rispondi SOLO con JSON valido, senza testo fuori dal JSON:
       if (hasTr) return 'Trascrizione lezione:\n\n' + notes + trTrunc;
       if (hasPdf) return 'Genera appunti universitari da questo materiale:\n\n' + notes + combinedDocs;
       return 'Genera appunti universitari dagli appunti dell\'utente:\n\n' + notes;
-    }
-
-    async function generateChunked(rawTr, hasPdf, notesItems) {
-      const compressed = normMath(compressTranscript(rawTr));
-      const chunks = splitChunks(compressed);
-      const tot = chunks.length;
-      const segs = [];
-      Prog.begin('segmenti');
-      for (let i = 0; i < chunks.length; i++) {
-        Prog.label('segmenti', `Riassunto dei segmenti (${i + 1}/${tot})`);
-        setOv(`Riassunto del segmento ${i + 1} di ${tot}...`);
-        const sys = SYS_CHUNK.replace(/\{N\}/g, String(i + 1)).replace(/\{TOT\}/g, String(tot));
-        // Riassunti dei segmenti: lavoro semplice, modello leggero (attese e cambi gestiti da callAI)
-        const raw = await callAI(`Segmento ${i + 1} di ${tot}:\n\n${chunks[i]}`, sys, { tier: 'light' });
-        try { segs.push(parseJSON(raw)); } catch { segs.push({ segment: i + 1, summary_text: raw.slice(0, 800), key_points: [], topics_covered: [], formulas_or_code: [] }); }
-        if (i < chunks.length - 1) await sleepAbortable(1200);
-      }
-      Prog.done('segmenti', tot + ' segmenti');
-      Prog.begin('unione');
-      setOv('Unione degli appunti dei segmenti...');
-      const pdfSec = hasPdf ? '\n\n## MATERIALE:\n' + uploadedFiles.map(f => f.name + ':\n' + f.txt.slice(0, 20000)).join('\n\n---\n\n') : '';
-      const mergeMsg = `Riassunti di ${tot} segmenti (lezione ~${Math.round(rawTr.split(/\s+/).length)} parole):\n\n`
-        + segs.map((s, i) => `### Segmento ${i + 1}:\n${(s.topics_covered || []).join(', ')}\n${(s.key_points || []).join(' | ')}\n${s.summary_text || ''}`).join('\n\n')
-        + pdfSec
-        + (notesItems && notesItems.length ? '\n\n' + notesBlock(notesItems) : '');
-      const merged = parseJSON(await callAI(mergeMsg, getSysMerge(), { tier: 'heavy' }));
-      Prog.done('unione');
-      return merged;
     }
 
     // ══════════════════════════════════════════════════════════════

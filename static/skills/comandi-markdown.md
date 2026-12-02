@@ -25,11 +25,11 @@ Puoi usare tutti questi strumenti. Scegli quello giusto con la skill `quando-usa
 | Link a una nota | `[[Concetto]]`, con testo diverso `[[Concetto\|testo]]`, a una sezione `[[Concetto#Parte]]` |
 | Link esterno | `[testo](https://url)` |
 | Embed | `![[file.pdf#page=3]]`, `![[immagine.png]]`; video `![](https://www.youtube.com/watch?v=ID)` |
-| Tag | `#materia/argomento` (con almeno una lettera) |
+| Tag | `#` seguito dalla materia e dall'argomento della lezione, es. per chimica sugli acidi `#chimica/acidi` (con almeno una lettera) |
 | Commento nascosto | `%%testo%%` (visibile solo in modifica) |
 | Separatore | `---` su una riga a sé |
 | Schema | blocco ` ```mermaid ` (vedi `schemi-mermaid`) |
-| Riferimento al PDF | riga che inizia con `📄 p.X:` |
+| Riferimento al PDF | riga che inizia con `📄 p.X:`, solo se è stato fornito un PDF |
 
 ## Regole
 1. Lascia una riga vuota tra i paragrafi e prima e dopo elenchi, tabelle, callout e blocchi.
